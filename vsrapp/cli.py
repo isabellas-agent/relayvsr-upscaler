@@ -13,6 +13,7 @@ import logging
 import sys
 import threading
 import time
+import uuid
 
 
 def main(argv=None):
@@ -94,7 +95,7 @@ def _upscale(args):
         print(f"\r{progress.get('phase', '')}: {written}/{total} frames, {progress.get('fps', 0)} fps   ",
               end="", file=sys.stderr, flush=True)
 
-    job_id = f"cli-{int(time.time())}"
+    job_id = uuid.uuid4().hex
     pipeline = Pipeline(job_id, job_settings, state, report, threading.Event(), threading.Event())
     outcome = pipeline.run()
     print(file=sys.stderr)
