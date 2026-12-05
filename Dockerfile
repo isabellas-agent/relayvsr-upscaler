@@ -21,10 +21,13 @@ RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99sandbox \
  && apt-get install -y --no-install-recommends tini \
  && rm -rf /var/lib/apt/lists/*
 
+COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv
+ENV UV_SYSTEM_PYTHON=1 UV_NO_CACHE=1 UV_HTTP_TIMEOUT=300
+
 WORKDIR /app
-RUN pip install "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX}"
+RUN uv pip install "torch==${TORCH_VERSION}" --index-url "${TORCH_INDEX}"
 COPY requirements.txt .
-RUN pip install -r requirements.txt
+RUN uv pip install -r requirements.txt
 COPY vsrapp ./vsrapp
 
 VOLUME ["/data", "/models"]
