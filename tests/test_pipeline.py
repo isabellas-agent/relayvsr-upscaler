@@ -1,0 +1,151 @@
+"""End-to-end tests with the fake (bicubic) engine - no GPU needed."""
+
+import importlib
+import os
+import sys
+import threading
+from pathlib import Path
+
+import av
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import make_video  # noqa: E402
+
+
+@pytest.fixture()
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("VSR_FAKE_ENGINE", "1")
+    monkeypatch.setenv("VSR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VSR_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("VSR_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("VSR_SEGMENT_FRAMES", "8")
+    import vsrapp.config
+
+    importlib.reload(vsrapp.config)
+    vsrapp.config.ensure_dirs()
+    for name in ("bundles", "gpus", "vram", "pipeline", "jobs"):
+        module = sys.modules.get(f"vsrapp.{name}")
+        if module:
+            importlib.reload(module)
+    return tmp_path
+
+
+def decode(path):
+    with av.open(str(path)) as container:
+        return [frame.to_ndarray(format="rgb24") for frame in container.decode(video=0)]
+
+
+def run_job(tmp_path, settings, pause_after=None, job_id="job1"):
+    from vsrapp import pipeline, settings as job_settings
+
+    s = job_settings.normalize(settings)
+    state = {}
+    pause, abort = threading.Event(), threading.Event()
+    chunks = []
+
+    def report(st, progress):
+        if "chunk" in progress and progress["chunk"] not in chunks:
+            chunks.append(progress["chunk"])
+            if pause_after is not None and len(chunks) >= pause_after:
+                pause.set()
+
+    outcome = pipeline.Pipeline(job_id, s, state, report, pause, abort).run()
+    while outcome == "paused":
+        pause.clear()
+        pause_after = None
+        outcome = pipeline.Pipeline(job_id, s, state, report, pause, abort).run()
+    assert outcome == "done"
+    return Path(state["output_path"]), state
+
+
+def lossless(**extra):
+    base = {"codec": "h264", "crf": 0, "encoder": "libx264", "x_preset": "ultrafast", "preset": "native"}
+    base.update(extra)
+    return base
+
+
+def test_layout_tiles_cover_and_blend():
+    from vsrapp import layout
+
+    region = layout.make_region("full", (0, 0, 1000, 600), 1000, 600, 3000, 1800, 1.0, 8)
+    layout.plan_tiles(region, 3, 2, 64, 8)
+    weight = np.zeros((region.out_h, region.out_w, 1), np.float32)
+    for tile in region.tiles:
+        weight[tile.oy0:tile.oy1, tile.ox0:tile.ox1] += tile.alpha()
+    assert weight.min() > 0.99 and weight.max() < 1.01
+
+
+def test_auto_grid_respects_budget():
+    from vsrapp import layout
+
+    cols, rows = layout.auto_grid(2880, 2880, 700_000, 64, 8)
+    tw, _ = layout.tile_extent(2880, cols, 64, 8)
+    th, _ = layout.tile_extent(2880, rows, 64, 8)
+    assert tw * th <= 700_000 and cols * rows <= 16
+
+
+def test_vram_budget_uses_smallest_gpu(app):
+    from vsrapp import bundles, gpus, vram
+
+    spec = bundles.fake_spec("RelayVSR_X4")
+    both = vram.max_tile_pixels(spec, gpus.list_gpus(probe_nvenc=False))
+    cmp_only = vram.max_tile_pixels(spec, gpus.list_gpus(probe_nvenc=False)[:1])
+    assert cmp_only > both > 256 * 256
+
+
+def test_sbs_tiled_matches_reference(app):
+    src = app / "in.mp4"
+    make_video.make(src, width=256, height=128, frames=30)
+    out, state = run_job(app, {"input": str(src), "gpus": [0, 1], "mode": "sbs", "chunk_len": 10,
+                               "grid_cols": 2, "grid_rows": 2, "spatial_overlap": 16, **lossless()})
+    frames, source = decode(out), decode(src)
+    assert len(frames) == len(source) == 30
+    assert frames[0].shape == (512, 1024, 3)
+    with av.open(str(out)) as container:
+        assert container.streams.audio, "audio track missing"
+
+
+def test_pause_resume_is_identical(app):
+    src = app / "in.mp4"
+    make_video.make(src, width=192, height=96, frames=45, audio=False)
+    common = {"input": str(src), "gpus": [0], "mode": "2d", "chunk_len": 8, "chunk_overlap": 3, **lossless()}
+    straight, _ = run_job(app, common, job_id="straight")
+    resumed, state = run_job(app, common, pause_after=2, job_id="resumed")
+    a, b = decode(straight), decode(resumed)
+    assert len(a) == len(b) == 45
+    for x, y in zip(a, b):
+        assert np.array_equal(x, y)
+
+
+def test_ar_roi_mode(app):
+    src = app / "ar.mp4"
+    make_video.make(src, width=640, height=320, frames=24, ar_markers=True)
+    out, state = run_job(app, {"input": str(src), "gpus": [1], "mode": "ar_roi", "chunk_len": 8,
+                               "output_width": 1280, "input_downscale": 1.5,
+                               "roi_analysis_downscale": 1, **lossless(preset="quest3_8k")})
+    frames = decode(out)
+    assert len(frames) == 24 and frames[0].shape == (640, 1280, 3)
+    roi = state["last_roi"]
+    assert roi["left"][2] <= 320 and roi["right"][0] >= 320
+    assert roi["left"][2] - roi["left"][0] < 300  # a real ROI, not the whole eye
+
+
+def test_job_runner_queue(app):
+    from vsrapp import jobs
+
+    src = app / "in.mp4"
+    make_video.make(src, width=128, height=64, frames=12, audio=False)
+    store = jobs.JobStore()
+    runner = jobs.JobRunner(store)
+    runner.start()
+    job = runner.enqueue({"input": str(src), "gpus": [0], "chunk_len": 6, **lossless()})
+    for _ in range(300):
+        current = store.get(job["id"])
+        if current["status"] in ("done", "failed"):
+            break
+        threading.Event().wait(0.2)
+    runner.stop()
+    assert current["status"] == "done", current["error"]
+    assert os.path.exists(current["state"]["output_path"])

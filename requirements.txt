@@ -1,0 +1,8 @@
+# torch is installed separately in the Dockerfile from the CUDA wheel index
+av>=19,<20
+fastapi>=0.165,<1
+uvicorn[standard]>=0.55,<1
+numpy>=2.5,<3
+opencv-python-headless>=5.1,<6
+safetensors>=0.8,<1
+huggingface-hub>=2.6,<3

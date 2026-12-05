@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Relay-VSR Upscaler</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Relay-VSR Upscaler</h1>
+  <nav>
+    <button data-tab="jobs" class="active">Jobs</button>
+    <button data-tab="new">New job</button>
+    <button data-tab="files">Files</button>
+  </nav>
+  <span id="conn" class="badge">connecting…</span>
+</header>
+
+<main>
+  <!-- ======================================================= Jobs -->
+  <section id="tab-jobs" class="tab active">
+    <div id="current" class="card hidden"></div>
+    <div class="card">
+      <h2>Queue</h2>
+      <table id="jobs-table">
+        <thead><tr><th>Input</th><th>Mode</th><th>Status</th><th>Progress</th><th>Speed / ETA</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint">One job runs at a time. While a job is paused the queue is held and its GPUs are free.</p>
+    </div>
+  </section>
+
+  <!-- ======================================================= New job -->
+  <section id="tab-new" class="tab">
+    <form id="job-form" class="card">
+      <h2>New job</h2>
+
+      <fieldset>
+        <legend>Input</legend>
+        <div class="row">
+          <label>Video <select name="input" id="input-select" required></select></label>
+          <label class="file-btn">Upload…<input type="file" id="upload-file" accept="video/*,.mkv,.mp4,.mov,.webm"></label>
+        </div>
+        <div id="upload-progress" class="hidden"><progress max="100" value="0"></progress> <span></span></div>
+        <div id="input-info" class="hint"></div>
+        <div class="row">
+          <label>Mode
+            <select name="mode" id="mode">
+              <option value="2d">2D (whole frame)</option>
+              <option value="sbs">VR side-by-side (split eyes)</option>
+              <option value="ar_roi">AR side-by-side: upscale ROI only</option>
+            </select>
+          </label>
+          <label>Input downscale ×
+            <input type="number" name="input_downscale" value="1.0" min="1" max="16" step="0.05">
+          </label>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>Model &amp; GPUs</legend>
+        <div class="row">
+          <label>Model <select name="model" id="model"></select></label>
+          <button type="button" id="model-download" class="hidden">Download weights</button>
+          <span id="model-state" class="hint"></span>
+        </div>
+        <div id="gpu-list" class="gpu-list"></div>
+        <p class="hint">Tiles are sized for the smallest VRAM among the selected GPUs. Each chunk/tile goes to the next free GPU.</p>
+      </fieldset>
+
+      <fieldset>
+        <legend>Output</legend>
+        <div class="row">
+          <label>Preset <select name="preset" id="preset"></select></label>
+          <label>Output width (0 = native) <input type="number" name="output_width" id="output_width" min="0" max="16384" step="2"></label>
+        </div>
+        <p id="preset-desc" class="hint"></p>
+        <div class="row">
+          <label>Codec <select name="codec" id="codec"><option value="hevc">HEVC (H.265)</option><option value="h264">H.264</option></select></label>
+          <label>Encoder <select name="encoder" id="encoder"></select></label>
+          <label>CRF / CQ <input type="number" name="crf" id="crf" min="0" max="51"></label>
+          <label>Max rate Mbit/s (0 = off) <input type="number" name="maxrate_mbps" id="maxrate_mbps" min="0" step="5"></label>
+          <label>Level <input type="text" name="level" id="level" size="4"></label>
+        </div>
+        <div id="size-info" class="hint"></div>
+      </fieldset>
+
+      <fieldset id="ar-options" class="hidden">
+        <legend>AR ROI</legend>
+        <div class="row">
+          <label class="check"><input type="checkbox" name="roi_per_chunk" checked> Detect ROI per chunk (else once over the whole video)</label>
+          <label>Border px (1 or 4 values: L T R B) <input type="text" name="roi_border" value="5"></label>
+          <label>Analyse every Nth frame <input type="number" name="roi_step" value="1" min="1"></label>
+          <button type="button" id="roi-preview-btn">Preview ROI</button>
+        </div>
+        <img id="roi-preview" class="hidden" alt="ROI preview">
+      </fieldset>
+
+      <details>
+        <summary>Advanced</summary>
+        <div class="row">
+          <label>Chunk length (0 = auto) <input type="number" name="chunk_len" value="0" min="0" max="256"></label>
+          <label>Chunk overlap <input type="number" name="chunk_overlap" value="4" min="0"></label>
+          <label>Grid cols (0 = auto) <input type="number" name="grid_cols" value="0" min="0"></label>
+          <label>Grid rows (0 = auto) <input type="number" name="grid_rows" value="0" min="0"></label>
+          <label>Tile overlap px <input type="number" name="spatial_overlap" value="64" min="0"></label>
+        </div>
+        <div class="row">
+          <label>Seed <input type="number" name="seed" value="0"></label>
+          <label>Weight offload <select name="offload"><option value="auto">auto (off on ≥32 GB)</option><option value="on">on</option><option value="off">off</option></select></label>
+          <label>x265/x264 preset <select name="x_preset">
+            <option>ultrafast</option><option>superfast</option><option>veryfast</option><option>faster</option><option>fast</option>
+            <option selected>medium</option><option>slow</option><option>slower</option></select></label>
+          <label>NVENC preset <select name="nvenc_preset"><option>p1</option><option>p3</option><option>p4</option><option selected>p5</option><option>p6</option><option>p7</option></select></label>
+        </div>
+      </details>
+
+      <div class="row actions">
+        <button type="submit" class="primary">Add to queue</button>
+        <span id="form-msg"></span>
+      </div>
+    </form>
+  </section>
+
+  <!-- ======================================================= Files -->
+  <section id="tab-files" class="tab">
+    <div class="card">
+      <h2>Files <span id="disk" class="hint"></span></h2>
+      <div class="row">
+        <button id="files-refresh" type="button">Refresh</button>
+        <button id="files-delete" type="button" class="danger">Delete selected</button>
+      </div>
+      <h3>Outputs</h3>
+      <table id="outputs-table" class="files"><thead><tr><th><input type="checkbox" data-all="outputs"></th><th>Name</th><th>Size</th><th>Date</th><th></th></tr></thead><tbody></tbody></table>
+      <h3>Uploads</h3>
+      <table id="uploads-table" class="files"><thead><tr><th><input type="checkbox" data-all="uploads"></th><th>Name</th><th>Size</th><th>Date</th><th></th></tr></thead><tbody></tbody></table>
+      <div id="partials"></div>
+      <p class="hint">Nothing is deleted automatically. Files used by a queued, running, paused or failed job are locked.</p>
+    </div>
+  </section>
+</main>
+<script src="app.js" type="module"></script>
+</body>
+</html>

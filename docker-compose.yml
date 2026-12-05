@@ -1,0 +1,24 @@
+services:
+  relayvsr:
+    image: ghcr.io/isabellas-agent/relayvsr-upscaler:latest
+    container_name: relayvsr
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/data        # uploads/, outputs/, jobs/, jobs.sqlite3 (persistent)
+      - ./models:/models    # RelayVSR_X4/, RelayVSR_X2/ (downloaded on first use)
+    # Chunk frames are exchanged with the GPU workers through /dev/shm.
+    # 8K chunks need several GB; keep this below your free RAM.
+    shm_size: "24gb"
+    environment:
+      VSR_RAM_BUDGET_GB: "20"   # host RAM for in-flight chunk buffers
+      VSR_VRAM_MARGIN_GB: "3"   # VRAM kept free per GPU on top of the estimate
+      VSR_SEGMENT_FRAMES: "600" # resume granularity (frames per output segment)
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, compute, utility, video]

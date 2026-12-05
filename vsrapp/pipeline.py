@@ -1,0 +1,620 @@
+"""One upscale job: streaming reader -> multi-GPU units -> reassembler -> segmented encoder.
+
+Temporal chunking follows the Comfyui-Relay-VSR streaming node: chunk k covers source frames
+[k*step, k*step + chunk_len) with step = chunk_len - overlap; the first ``overlap`` frames of a
+chunk are crossfaded with the previous chunk's tail.  Chunks and spatial tiles are independent
+work units that go to whichever GPU is free.  Peak host RAM is bounded by the number of chunks
+in flight, never by the video length.
+
+Resume: after every closed segment the job state records ``next_chunk``.  On resume the
+previous chunk is recomputed only to regenerate the crossfade tail (``pending``), so the output
+is identical to an uninterrupted run.
+"""
+
+import logging
+import multiprocessing as mp
+import queue
+import shutil
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import bundles, config, gpus as gpu_inventory, layout, roi, video_io, vram, worker
+
+log = logging.getLogger(__name__)
+
+_EOS = "eos"
+_PAUSED = "paused"
+
+
+class JobAborted(Exception):
+    pass
+
+
+class JobPaused(Exception):
+    pass
+
+
+@dataclass
+class Chunk:
+    index: int
+    start: int
+    frames: int
+    input_path: Path
+    regions: list
+    roi_boxes: dict | None
+    discard: bool = False  # recomputed only for the crossfade tail after a resume
+    remaining: int = 0
+    done: threading.Event = field(default_factory=threading.Event)
+    outputs: dict = field(default_factory=dict)  # (region, tile) -> path
+
+
+def resolve_chunk_len(settings, src, out_w, out_h, n_gpus):
+    if settings["chunk_len"]:
+        return settings["chunk_len"]
+    in_flight = max(2, n_gpus + 1)
+    per_frame = src["width"] * src["height"] * 3 + out_w * out_h * 3 * 1.4
+    length = int(config.RAM_BUDGET_GB * 1024**3 / (in_flight * per_frame))
+    return max(settings["chunk_overlap"] + 4, min(48, max(8, length)))
+
+
+def choose_encoder(settings, all_gpus, width):
+    """Returns (gpu index or None, description)."""
+    choice = settings["encoder"]
+    codec = settings["codec"]
+    nvenc_limit = 8192 if codec == "hevc" else 4096
+    if choice.startswith("nvenc:"):
+        index = int(choice.split(":", 1)[1])
+        if width > nvenc_limit:
+            raise ValueError(f"NVENC {codec} supports at most {nvenc_limit} px width")
+        if not gpu_inventory.nvenc_available(index):
+            raise ValueError(f"GPU {index} has no usable NVENC")
+        return index, f"{codec}_nvenc on GPU {index}"
+    if choice == "auto" and width <= nvenc_limit:
+        for gpu in all_gpus:
+            if gpu.nvenc:
+                return gpu.index, f"{codec}_nvenc on GPU {gpu.index}"
+    return None, ("libx265" if codec == "hevc" else "libx264") + " (CPU)"
+
+
+class Pipeline:
+    def __init__(self, job_id, settings, state, report, pause_event, abort_event):
+        self.job_id = job_id
+        self.s = settings
+        self.state = state  # persisted between runs (resume)
+        self.report = report  # callable(state dict, progress dict)
+        self.pause_event = pause_event
+        self.abort_flag = abort_event
+        self.job_dir = config.JOBS_DIR / job_id
+        self.segment_dir = self.job_dir / "segments"
+        self.scratch = config.SCRATCH_DIR / job_id
+        self.error = None
+        self.progress = {}
+        self._lock = threading.Lock()
+        self._units = {}
+        self._gpu_stats = {}
+        self._last_preview = 0.0
+        self._finished = False
+
+    # ------------------------------------------------------------------ setup
+    def _resolve(self):
+        s = self.s
+        src = video_io.probe(s["input"])
+        if not config.FAKE_ENGINE:
+            self._phase("downloading model")
+            bundles.ensure(s["model"])
+        spec = bundles.spec_for(s["model"])
+        selected = gpu_inventory.by_index(s["gpus"])
+        out_w, out_h = layout.output_size(src["width"], src["height"], s["output_width"], s["input_downscale"], spec.scale)
+        max_tile = vram.max_tile_pixels(spec, selected, s["offload"])
+        chunk_len = resolve_chunk_len(s, src, out_w, out_h, len(selected))
+        overlap = min(s["chunk_overlap"], chunk_len - 1)
+        all_gpus = gpu_inventory.list_gpus()
+        encoder_gpu, encoder_label = choose_encoder(s, all_gpus, out_w)
+        resolved = {
+            "src": src,
+            "out_w": out_w,
+            "out_h": out_h,
+            "scale": spec.scale,
+            "wan_stride": spec.wan_stride,
+            "max_tile_pixels": max_tile,
+            "chunk_len": chunk_len,
+            "overlap": overlap,
+            "encoder_gpu": encoder_gpu,
+            "encoder": encoder_label,
+            "offload": {g.index: vram.offload_for(g.memory_total_mb, s["offload"]) for g in selected},
+        }
+        if src["fps"] > 60.5 and s["preset"].startswith("quest3"):
+            log.warning("Source is %.2f fps; the Quest 3 decodes 8K up to 60 fps", src["fps"])
+        return resolved, selected
+
+    def _phase(self, phase):
+        self.progress["phase"] = phase
+        self.report(self.state, self.progress)
+
+    # ------------------------------------------------------------------ main
+    def run(self):
+        """Returns 'done', 'paused' or 'aborted'; raises on failure."""
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        self.segment_dir.mkdir(parents=True, exist_ok=True)
+        if "resolved" not in self.state:
+            self._phase("preparing")
+            self.state["resolved"], selected = self._resolve()
+            self.state.setdefault("segments", [])
+            self.state.setdefault("next_chunk", 0)
+            self.state.setdefault("frames_written", 0)
+            self.report(self.state, self.progress)
+        else:
+            if not config.FAKE_ENGINE:
+                bundles.ensure(self.s["model"])
+            selected = gpu_inventory.by_index(self.s["gpus"])
+        r = self.state["resolved"]
+        log.info("job %s: %s", self.job_id, {k: v for k, v in r.items() if k != "src"})
+        log.info("source: %s", r["src"])
+        if self.state.get("next_chunk"):
+            log.info("resuming at chunk %s (%s segments kept)", self.state["next_chunk"], len(self.state["segments"]))
+        self._drop_uncommitted_segments()
+
+        if self.s["mode"] == "ar_roi" and not self.s["roi_per_chunk"] and "global_roi" not in self.state:
+            self.state["global_roi"] = self._scan_global_roi(r)
+            self.report(self.state, self.progress)
+
+        if self.state["next_chunk"] == "finished":
+            return self._finalize(r)
+
+        ctx = mp.get_context("spawn")
+        self.task_q, self.result_q = ctx.Queue(), ctx.Queue()
+        self.worker_abort = ctx.Event()
+        procs = []
+        try:
+            self._phase("loading model")
+            for gpu in selected:
+                proc = ctx.Process(
+                    target=worker.run,
+                    args=(gpu.uuid, gpu.index, self.s["model"], r["offload"].get(gpu.index, r["offload"].get(str(gpu.index), True)),
+                          self.task_q, self.result_q, self.worker_abort, config.FAKE_ENGINE),
+                    name=f"gpu-worker-{gpu.index}", daemon=True,
+                )
+                proc.start()
+                procs.append(proc)
+                self._gpu_stats[gpu.index] = {"name": gpu.name, "units": 0, "busy_s": 0.0, "state": "loading"}
+            self._wait_ready(procs)
+            self._phase("upscaling")
+            outcome = self._stream(r, len(procs))
+        except JobAborted:
+            outcome = "aborted"
+        finally:
+            self._finished = True
+            self._stop_workers(procs)
+            shutil.rmtree(self.scratch, ignore_errors=True)
+        if outcome == "done":
+            return self._finalize(r)
+        if outcome == "aborted":
+            self.cleanup()
+        return outcome
+
+    def cleanup(self):
+        shutil.rmtree(self.scratch, ignore_errors=True)
+        shutil.rmtree(self.job_dir / "segments", ignore_errors=True)
+
+    def _drop_uncommitted_segments(self):
+        keep = set(self.state.get("segments", []))
+        for path in self.segment_dir.glob("seg_*.mp4"):
+            if path.name not in keep:
+                path.unlink(missing_ok=True)
+
+    def _wait_ready(self, procs):
+        ready = set()
+        while len(ready) < len(procs):
+            self._check_abort()
+            try:
+                message = self.result_q.get(timeout=0.5)
+            except queue.Empty:
+                if any(not proc.is_alive() for proc in procs):
+                    raise RuntimeError("a GPU worker exited while loading the model")
+                continue
+            if message["type"] == "ready":
+                ready.add(message["gpu"])
+                self._gpu_stats[message["gpu"]]["state"] = "ready"
+                self.report(self.state, self._progress_snapshot())
+            elif message["type"] == "load_error":
+                raise RuntimeError(f"GPU {message['gpu']}: model load failed: {message['error']}")
+
+    def _stop_workers(self, procs):
+        if self.worker_abort.is_set() if hasattr(self, "worker_abort") else False:
+            self._drain(self.task_q)
+        for _ in procs:
+            try:
+                self.task_q.put(None)
+            except Exception:
+                pass
+        deadline = time.time() + 60
+        for proc in procs:
+            proc.join(timeout=max(1, deadline - time.time()))
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(5)
+        for stats in self._gpu_stats.values():
+            stats["state"] = "stopped"
+
+    @staticmethod
+    def _drain(q):
+        try:
+            while True:
+                q.get_nowait()
+        except Exception:
+            pass
+
+    def _check_abort(self):
+        if self.abort_flag.is_set():
+            self.worker_abort.set() if hasattr(self, "worker_abort") else None
+            raise JobAborted()
+        if self.error:
+            raise RuntimeError(self.error)
+
+    # ------------------------------------------------------------------ streaming
+    def _stream(self, r, n_workers):
+        s = self.s
+        chunk_len, overlap = r["chunk_len"], r["overlap"]
+        step = chunk_len - overlap
+        next_chunk = self.state["next_chunk"]
+        first_chunk = next_chunk - 1 if (next_chunk > 0 and overlap) else next_chunk
+        in_flight = threading.Semaphore(max(2, n_workers + 1))
+        chunk_q = queue.Queue()
+        stop_reading = threading.Event()
+
+        collector = threading.Thread(target=self._collect, daemon=True, name="collector")
+        collector.start()
+        reader = threading.Thread(
+            target=self._read, args=(r, first_chunk, next_chunk, step, chunk_q, in_flight, stop_reading),
+            daemon=True, name="reader",
+        )
+        reader.start()
+
+        writer_gpu = r["encoder_gpu"]
+        codec, options = video_io.encoder_options(s, writer_gpu)
+        writer = video_io.SegmentWriter(
+            self.segment_dir, r["out_w"], r["out_h"], r["src"]["fps_fraction"], codec, options,
+            first_index=len(self.state["segments"]),
+        )
+        pending = None
+        started = time.time()
+        frames_at_start = self.state["frames_written"]
+        try:
+            while True:
+                self._check_abort()
+                try:
+                    item = chunk_q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                if item == _EOS:
+                    for frame in pending or []:
+                        writer.write(frame)
+                        self.state["frames_written"] += 1
+                    name = writer.finish()
+                    if name:
+                        self.state["segments"].append(name)
+                    self.state["next_chunk"] = "finished"
+                    self.report(self.state, self._progress_snapshot(started, frames_at_start))
+                    return "done"
+                if item == _PAUSED:
+                    log.info("paused after chunk %s; stopping GPU workers", self.state["next_chunk"])
+                    name = writer.finish()
+                    if name:
+                        self.state["segments"].append(name)
+                    self.report(self.state, self._progress_snapshot(started, frames_at_start))
+                    return "paused"
+                chunk = item
+                while not chunk.done.wait(0.5):
+                    self._check_abort()
+                self._check_abort()
+                pending = self._assemble(chunk, r, overlap, pending, writer)
+                self._release_chunk(chunk)
+                in_flight.release()
+                if not chunk.discard:
+                    self.state["next_chunk"] = chunk.index + 1
+                    if chunk.roi_boxes:
+                        self.state["last_roi"] = chunk.roi_boxes
+                    if writer.frames_in_segment >= config.SEGMENT_FRAMES:
+                        name = writer.close_segment()
+                        if name:
+                            self.state["segments"].append(name)
+                self.report(self.state, self._progress_snapshot(started, frames_at_start, chunk))
+                log.info("chunk %d: %d frames, regions %s", chunk.index, chunk.frames,
+                         [(rg.name, rg.in_w, rg.in_h, len(rg.tiles)) for rg in chunk.regions])
+                if self.pause_event.is_set():
+                    stop_reading.set()
+        except BaseException:
+            stop_reading.set()
+            self.worker_abort.set()
+            writer.abort()
+            raise
+        finally:
+            stop_reading.set()
+            # unblock the reader if it waits for a slot
+            for _ in range(4):
+                in_flight.release()
+
+    def _read(self, r, first_chunk, next_chunk, step, chunk_q, in_flight, stop_reading):
+        try:
+            self._read_chunks(r, first_chunk, next_chunk, step, chunk_q, in_flight, stop_reading)
+        except Exception as error:  # surfaced through _check_abort
+            log.exception("reader failed")
+            self.error = f"reading/planning failed: {error}"
+
+    def _read_chunks(self, r, first_chunk, next_chunk, step, chunk_q, in_flight, stop_reading):
+        s = self.s
+        chunk_len, overlap = r["chunk_len"], r["overlap"]
+        src = r["src"]
+        width, height = src["width"], src["height"]
+        frame_bytes = width * height * 3
+        reader = video_io.FrameReader(s["input"])
+        frames_iter = iter(reader)
+        try:
+            skip = first_chunk * step
+            for _ in range(skip):
+                if next(frames_iter, None) is None:
+                    break
+            index = first_chunk
+            tail = []
+            last_roi = self.state.get("last_roi")
+            while True:
+                if stop_reading.is_set() and index > first_chunk:
+                    chunk_q.put(_PAUSED)
+                    return
+                while not in_flight.acquire(timeout=0.5):
+                    if self.abort_flag.is_set() or self.error:
+                        return
+                if self.abort_flag.is_set() or self.error:
+                    return
+                if stop_reading.is_set() and index > first_chunk:
+                    in_flight.release()
+                    chunk_q.put(_PAUSED)
+                    return
+                want = chunk_len - len(tail)
+                path = self.scratch / f"in_{index:06d}.u8"
+                buffer = np.memmap(path, dtype=np.uint8, mode="w+", shape=(chunk_len, height, width, 3))
+                for i, frame in enumerate(tail):
+                    buffer[i] = frame
+                count = len(tail)
+                new = 0
+                while new < want:
+                    frame = next(frames_iter, None)
+                    if frame is None:
+                        break
+                    if frame.shape[:2] != (height, width):
+                        raise ValueError("frame size changes inside the video")
+                    buffer[count] = frame
+                    count += 1
+                    new += 1
+                if new == 0:
+                    del buffer
+                    path.unlink(missing_ok=True)
+                    in_flight.release()
+                    chunk_q.put(_EOS)
+                    return
+                buffer.flush()
+                tail = [np.array(buffer[i]) for i in range(max(0, count - overlap), count)] if overlap else []
+                boxes = None
+                if s["mode"] == "ar_roi":
+                    boxes, last_roi = self._chunk_roi(buffer, count, width, height, last_roi)
+                del buffer
+                chunk = self._plan_chunk(r, index, index * step, count, path, boxes)
+                chunk.discard = index < next_chunk
+                self._dispatch(chunk, r)
+                chunk_q.put(chunk)
+                index += 1
+        finally:
+            reader.close()
+
+    def _chunk_roi(self, buffer, count, width, height, last_roi):
+        if not self.s["roi_per_chunk"]:
+            return self.state["global_roi"], last_roi
+        acc = roi.RoiAccumulator(width, height, tuple(self.s["roi_border"]),
+                                 self.s["roi_analysis_downscale"], self.s["roi_step"])
+        for i in range(count):
+            acc.add(np.asarray(buffer[i]))
+        boxes = acc.result()
+        half = width // 2
+        whole = {"left": [0, 0, half, height], "right": [half, 0, width, height]}
+        result = {}
+        for eye in ("left", "right"):
+            result[eye] = boxes[eye] or (last_roi or {}).get(eye) or whole[eye]
+        return result, result
+
+    def _scan_global_roi(self, r):
+        self._phase("scanning ROI")
+        src = r["src"]
+        acc = roi.RoiAccumulator(src["width"], src["height"], tuple(self.s["roi_border"]),
+                                 self.s["roi_analysis_downscale"], self.s["roi_step"])
+        reader = video_io.FrameReader(self.s["input"])
+        try:
+            for i, frame in enumerate(reader):
+                if self.abort_flag.is_set():
+                    raise JobAborted()
+                acc.add(frame)
+                if i % 100 == 0:
+                    self.progress["scan_frames"] = i
+                    self.report(self.state, self.progress)
+        finally:
+            reader.close()
+        boxes = acc.result()
+        half = src["width"] // 2
+        whole = {"left": [0, 0, half, src["height"]], "right": [half, 0, src["width"], src["height"]]}
+        return {eye: boxes[eye] or whole[eye] for eye in ("left", "right")}
+
+    def _plan_chunk(self, r, index, start, count, path, boxes):
+        s = self.s
+        src = r["src"]
+        if s["mode"] == "ar_roi":
+            rects = [("left", boxes["left"]), ("right", boxes["right"])]
+        else:
+            rects = layout.base_regions(s["mode"], src["width"], src["height"])
+        regions = layout.plan_regions(
+            rects, src["width"], src["height"], r["out_w"], r["out_h"], s["input_downscale"], r["wan_stride"],
+            s["spatial_overlap"], (s["grid_cols"], s["grid_rows"]), r["max_tile_pixels"],
+        )
+        return Chunk(index, start, count, path, regions, boxes)
+
+    def _dispatch(self, chunk, r):
+        src = r["src"]
+        units = []
+        for ri, region in enumerate(chunk.regions):
+            for tile in region.tiles:
+                unit_id = f"{chunk.index}:{ri}:{tile.index}"
+                out_path = self.scratch / f"out_{chunk.index:06d}_{ri}_{tile.index}.u8"
+                chunk.outputs[(ri, tile.index)] = out_path
+                units.append({
+                    "unit": unit_id,
+                    "input": str(chunk.input_path),
+                    "frames": chunk.frames,
+                    "height": src["height"],
+                    "width": src["width"],
+                    "crop": [region.x0, region.y0, region.x1, region.y1],
+                    "model_input": [region.in_w, region.in_h],
+                    "tile": [tile.x0, tile.x1, tile.y0, tile.y1],
+                    "out_size": [tile.out_w, tile.out_h],
+                    "output": str(out_path),
+                    "seed": self.s["seed"],
+                })
+        chunk.remaining = len(units)
+        with self._lock:
+            for unit in units:
+                self._units[unit["unit"]] = chunk
+        for unit in units:
+            self.task_q.put(unit)
+
+    def _collect(self):
+        while True:
+            try:
+                message = self.result_q.get(timeout=0.5)
+            except queue.Empty:
+                if self.abort_flag.is_set() or self.error or self._finished:
+                    return
+                continue
+            except (EOFError, OSError):
+                return
+            kind = message["type"]
+            if kind == "done":
+                with self._lock:
+                    chunk = self._units.pop(message["unit"], None)
+                    stats = self._gpu_stats.setdefault(message["gpu"], {"units": 0, "busy_s": 0.0})
+                    stats["units"] += 1
+                    stats["busy_s"] += message["seconds"]
+                    stats["last_unit_s"] = round(message["seconds"], 2)
+                    stats["state"] = "running"
+                if chunk is not None:
+                    chunk.remaining -= 1
+                    if chunk.remaining == 0:
+                        chunk.done.set()
+            elif kind == "error":
+                self.error = f"GPU {message['gpu']} failed on unit {message['unit']}: {message['error']}"
+                self.worker_abort.set()
+                return
+            elif kind == "aborted":
+                continue
+
+    def _assemble(self, chunk, r, overlap, pending, writer):
+        """Compose, crossfade and emit one chunk's frames; returns the new pending tail."""
+        out_w, out_h = r["out_w"], r["out_h"]
+        tiles = {}
+        for (ri, ti), path in chunk.outputs.items():
+            tile = chunk.regions[ri].tiles[ti]
+            tiles[(ri, ti)] = np.memmap(path, dtype=np.uint8, mode="r", shape=(chunk.frames, tile.out_h, tile.out_w, 3))
+        src_frames = None
+        if self.s["mode"] == "ar_roi":
+            src = r["src"]
+            src_frames = np.memmap(chunk.input_path, dtype=np.uint8, mode="r",
+                                   shape=(chunk.frames, src["height"], src["width"], 3))
+        outputs = []
+        for i in range(chunk.frames):
+            if src_frames is not None:
+                canvas = cv2.resize(np.asarray(src_frames[i]), (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+            else:
+                canvas = np.empty((out_h, out_w, 3), dtype=np.uint8)
+            for ri, region in enumerate(chunk.regions):
+                frames = [tiles[(ri, tile.index)][i] for tile in region.tiles]
+                canvas[region.oy0:region.oy1, region.ox0:region.ox1] = layout.compose_region(frames, region)
+            outputs.append(canvas)
+
+        if pending is not None and overlap:
+            for i in range(min(overlap, len(pending), len(outputs))):
+                weight = (i + 0.5) / overlap
+                blended = pending[i].astype(np.float32) * (1.0 - weight) + outputs[i].astype(np.float32) * weight
+                outputs[i] = np.clip(blended + 0.5, 0, 255).astype(np.uint8)
+
+        if chunk.discard:
+            return outputs[-overlap:] if overlap else None
+        emit = outputs[:-overlap] if overlap else outputs
+        new_pending = outputs[-overlap:] if overlap else None
+        if overlap and len(outputs) <= overlap:
+            emit, new_pending = [], outputs
+        for frame in emit:
+            writer.write(frame)
+            self.state["frames_written"] += 1
+        self._maybe_preview(outputs[-1], chunk, r)
+        return new_pending
+
+    def _release_chunk(self, chunk):
+        chunk.input_path.unlink(missing_ok=True)
+        for path in chunk.outputs.values():
+            Path(path).unlink(missing_ok=True)
+
+    def _maybe_preview(self, frame, chunk, r):
+        now = time.time()
+        if now - self._last_preview < 5:
+            return
+        self._last_preview = now
+        scale = 1280 / frame.shape[1]
+        small = cv2.resize(frame, (1280, max(2, int(frame.shape[0] * scale))), interpolation=cv2.INTER_AREA)
+        bgr = cv2.cvtColor(small, cv2.COLOR_RGB2BGR)
+        if self.s["mode"] == "ar_roi":
+            for region in chunk.regions:
+                p0 = (int(region.ox0 * scale), int(region.oy0 * scale))
+                p1 = (int(region.ox1 * scale), int(region.oy1 * scale))
+                cv2.rectangle(bgr, p0, p1, (0, 200, 255), 2)
+        self.job_dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.job_dir / "preview.tmp.jpg"
+        cv2.imwrite(str(tmp), bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        tmp.replace(self.job_dir / "preview.jpg")
+
+    def _progress_snapshot(self, started=None, frames_at_start=0, chunk=None):
+        r = self.state.get("resolved", {})
+        total = r.get("src", {}).get("frames") or 0
+        written = self.state.get("frames_written", 0)
+        progress = dict(self.progress)
+        progress.update({"frames_written": written, "frames_total": total, "gpus": self._gpu_stats})
+        if started:
+            elapsed = max(1e-6, time.time() - started)
+            fps = (written - frames_at_start) / elapsed
+            progress["fps"] = round(fps, 3)
+            if fps > 0 and total:
+                progress["eta_s"] = int(max(0, total - written) / fps)
+        if chunk is not None:
+            progress["chunk"] = chunk.index
+            progress["regions"] = [region.to_dict() for region in chunk.regions]
+        self.progress = progress
+        return progress
+
+    # ------------------------------------------------------------------ finalize
+    def _finalize(self, r):
+        self._phase("muxing")
+        paths = [self.segment_dir / name for name in self.state["segments"]]
+        if not paths:
+            raise RuntimeError("no video frames were produced")
+        out_path = Path(self.state.get("output_path") or self._output_path(r))
+        video_io.finalize(paths, self.s["input"], out_path, hvc1=self.s["codec"] == "hevc")
+        self.state["output_path"] = str(out_path)
+        shutil.rmtree(self.segment_dir, ignore_errors=True)
+        self.report(self.state, self.progress)
+        return "done"
+
+    def _output_path(self, r):
+        stem = Path(self.s["input"]).stem
+        name = f"{stem}_{self.s['mode']}_{r['out_w']}x{r['out_h']}_{self.job_id[:8]}.mp4"
+        config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        return config.OUTPUT_DIR / name
