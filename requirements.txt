@@ -6,3 +6,4 @@ numpy>=2.5,<3
 opencv-python-headless>=5.1,<6
 safetensors>=0.8,<1
 huggingface-hub>=2.6,<3
+comfy-kitchen>=0.2.42,<0.3  # INT8 conv-rotation kernels (CUDA/Triton, eager fallback)

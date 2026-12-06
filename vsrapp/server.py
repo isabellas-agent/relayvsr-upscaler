@@ -18,8 +18,9 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import bundles, config, gpus, roi, settings as job_settings, video_io
+from . import bundles, config, gpus, logs, roi, settings as job_settings, video_io, vram
 from .jobs import JobRunner, JobStore
+from .tasks import TaskManager
 
 log = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).parent / "web"
@@ -27,19 +28,47 @@ PARTIAL_DIR_NAME = ".partial"
 
 store: JobStore | None = None
 runner: JobRunner | None = None
+tasks: TaskManager | None = None
 
 
 @asynccontextmanager
 async def lifespan(_app):
-    global store, runner
-    logging.getLogger("vsrapp").setLevel(logging.INFO)
+    global store, runner, tasks
+    logs.setup("server")
     config.ensure_dirs()
     (config.UPLOAD_DIR / PARTIAL_DIR_NAME).mkdir(parents=True, exist_ok=True)
+    _log_startup()
     store = JobStore()
     runner = JobRunner(store)
+    tasks = TaskManager(runner.gpu_lock)
     runner.start()
     yield
+    log.info("shutting down")
     runner.stop()
+
+
+def _log_startup():
+    from . import __version__
+
+    log.info("relayvsr-upscaler %s starting; data %s, models %s, scratch %s, log level %s%s", __version__,
+             config.DATA_DIR, config.MODELS_DIR, config.SCRATCH_DIR, logging.getLevelName(logs.level()),
+             " [FAKE ENGINE]" if config.FAKE_ENGINE else "")
+    log.info("RAM budget %.0f GB, VRAM margin %.1f GB, segment %d frames", config.RAM_BUDGET_GB,
+             config.VRAM_MARGIN_GB, config.SEGMENT_FRAMES)
+    try:
+        for gpu in gpus.list_gpus():
+            log.info("GPU %d: %s, %d MiB, NVENC %s, %s", gpu.index, gpu.name, gpu.memory_total_mb,
+                     "yes" if gpu.nvenc else "no", gpu.uuid)
+    except Exception:
+        log.exception("GPU inventory failed")
+    for name, info in bundles.discover().items():
+        log.info("model %s: %s", name, "installed" if info["installed"] else "not installed")
+    for path in (config.SCRATCH_DIR,):
+        try:
+            usage = shutil.disk_usage(path)
+            log.info("%s: %.1f GiB free", path, usage.free / 2**30)
+        except OSError:
+            pass
 
 
 app = FastAPI(title="Relay-VSR Upscaler", lifespan=lifespan)
@@ -53,6 +82,12 @@ async def _value_error(_request, error):
 @app.exception_handler(KeyError)
 async def _key_error(_request, error):
     return JSONResponse({"detail": f"not found: {error}"}, status_code=404)
+
+
+@app.exception_handler(Exception)
+async def _unexpected(request, error):
+    log.error("%s %s failed", request.method, request.url.path, exc_info=error)
+    return JSONResponse({"detail": f"internal error: {type(error).__name__}: {error}"}, status_code=500)
 
 
 # ------------------------------------------------------------------ system
@@ -80,8 +115,94 @@ def download_model(name: str):
 def _safe_download(name):
     try:
         bundles.download(name)
+        log.info("download of %s finished", name)
     except Exception:
         log.exception("download of %s failed", name)
+
+
+@app.post("/api/models/{name}/convert")
+async def convert_model(name: str, request: Request):
+    body = await _json(request)
+    info = bundles.discover().get(name)
+    if info is None:
+        raise HTTPException(404, "unknown model")
+    if info.get("quant") == "int8":
+        raise ValueError(f"{name} is already INT8")
+    return _public_task(tasks.start("convert", {"model": name, "device": str(body.get("device", "cpu"))}))
+
+
+# ------------------------------------------------------------------ benchmark / calibration
+async def _json(request):
+    try:
+        return await request.json()
+    except ValueError:
+        return {}
+
+
+def _public_task(task):
+    return {key: value for key, value in task.items() if key != "cancel"}
+
+
+@app.get("/api/tasks")
+def list_tasks():
+    return [_public_task(task) for task in tasks.snapshot()]
+
+
+@app.post("/api/tasks/cancel")
+def cancel_task():
+    tasks.cancel()
+    return {"cancelled": True}
+
+
+@app.post("/api/bench")
+async def start_bench(request: Request):
+    body = await _json(request)
+    gpu = int(body["gpu"])
+    gpus.by_index([gpu])
+    model = body.get("model") or "RelayVSR_X4"
+    if model not in bundles.discover():
+        raise ValueError(f"unknown model {model}")
+    sizes = [int(size) for size in body.get("sizes") or []]
+    if any(size < 64 or size > 4096 for size in sizes):
+        raise ValueError("tile sizes must be between 64 and 4096 px")
+    params = {
+        "gpu": gpu, "model": model, "offload": body.get("offload", "auto"), "sizes": sizes,
+        "frames": int(body.get("frames", 6)), "save": bool(body.get("save", True)),
+    }
+    if params["offload"] not in ("auto", "on", "off"):
+        raise ValueError("offload must be auto, on or off")
+    return _public_task(tasks.start("bench", params))
+
+
+@app.get("/api/calibration")
+def calibration(offload: str = "auto"):
+    gpu_list = gpus.list_gpus(probe_nvenc=False)
+    result = []
+    for name, info in bundles.discover().items():
+        if not info["installed"]:
+            continue
+        try:
+            result.append({**vram.report(bundles.spec_for(name), gpu_list, offload), "scale": info["scale"],
+                           "quant": info.get("quant")})
+        except Exception as error:
+            log.exception("calibration report for %s failed", name)
+            result.append({"model": name, "error": str(error)})
+    return {"models": result, "margin_gb": config.VRAM_MARGIN_GB, "path": str(config.CALIBRATION_PATH)}
+
+
+@app.put("/api/calibration/{model}")
+async def set_calibration(model: str, request: Request):
+    body = await request.json()
+    per_mp = float(body["gib_per_megapixel"])
+    fixed = float(body["fixed_gib"])
+    vram.set_calibration(model, per_mp * 2**30 / 1e6, fixed * 2**30)
+    return {"saved": model}
+
+
+@app.delete("/api/calibration/{model}")
+def delete_calibration(model: str):
+    vram.delete_calibration(model)
+    return {"deleted": model}
 
 
 # ------------------------------------------------------------------ jobs
@@ -162,7 +283,10 @@ async def live(websocket: WebSocket):
     last = None
     try:
         while True:
-            payload = json.dumps({"jobs": [_public_job(job) for job in store.list()], "current": runner.current})
+            payload = json.dumps({
+                "jobs": [_public_job(job) for job in store.list()], "current": runner.current,
+                "tasks": [_public_task(task) for task in tasks.snapshot()],
+            }, default=str)
             if payload != last:
                 await websocket.send_text(payload)
                 last = payload
@@ -239,6 +363,7 @@ async def upload_start(request: Request):
     if size <= 0:
         raise HTTPException(400, "empty file")
     upload_id = uuid.uuid4().hex
+    log.info("upload %s started: %s (%.1f MiB)", upload_id, body["filename"], size / 2**20)
     part, meta = _partial(upload_id)
     meta.write_text(json.dumps({"filename": _safe_name(body["filename"]), "size": size}))
     part.touch()
@@ -273,6 +398,7 @@ async def upload_chunk(upload_id: str, request: Request, offset: int):
     target = _unique(config.UPLOAD_DIR, info["filename"])
     part.replace(target)
     meta.unlink(missing_ok=True)
+    log.info("upload complete: %s (%.1f MiB)", target.name, current / 2**20)
     return {"offset": current, "done": True, "name": target.name}
 
 
@@ -340,6 +466,7 @@ def delete_file(kind: str, name: str):
     if str(path) in runner.locked_files():
         raise HTTPException(409, "file is used by a queued, running, paused or failed job")
     path.unlink()
+    log.info("deleted %s/%s", kind, name)
     return {"deleted": name}
 
 
@@ -358,6 +485,7 @@ async def delete_files(request: Request):
             skipped.append(item)
             continue
         path.unlink()
+        log.info("deleted %s/%s", item["kind"], item["name"])
         deleted.append(item)
     return {"deleted": deleted, "skipped": skipped}
 

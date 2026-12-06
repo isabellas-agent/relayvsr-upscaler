@@ -50,4 +50,8 @@ pre { background: #0c0f12; padding: .6rem; border-radius: 6px; max-height: 320px
 .current-grid ul { margin: .4rem 0; padding-left: 1.2rem; color: var(--muted); font-size: .85rem; }
 #roi-preview { max-width: 100%; margin-top: .6rem; border-radius: 6px; }
 .actions { margin-top: 1rem; }
+.bad { color: var(--bad); }
+.status.st-done { color: var(--ok); } .status.st-failed, .status.st-cancelled { color: var(--bad); } .status.st-running { color: var(--accent); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+code { background: #0c0f12; padding: 0 .3rem; border-radius: 4px; }
 @media (max-width: 900px) { .current-grid { grid-template-columns: 1fr; } }

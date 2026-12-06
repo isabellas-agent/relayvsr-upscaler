@@ -20,6 +20,7 @@ async function api(path, opts = {}) {
 let system = null;
 let jobs = [];
 let currentId = null;
+let tasks = [];
 
 // ------------------------------------------------------------------ tabs
 $$("nav button").forEach((btn) => btn.addEventListener("click", () => {
@@ -27,6 +28,7 @@ $$("nav button").forEach((btn) => btn.addEventListener("click", () => {
   $$(".tab").forEach((t) => t.classList.toggle("active", t.id === `tab-${btn.dataset.tab}`));
   if (btn.dataset.tab === "files") loadFiles();
   if (btn.dataset.tab === "new") loadSystem();
+  if (btn.dataset.tab === "bench") loadBench();
 }));
 
 // ------------------------------------------------------------------ live jobs (WebSocket)
@@ -35,7 +37,13 @@ function connect() {
   const ws = new WebSocket(`${proto}://${location.host}${location.pathname.replace(/[^/]*$/, "")}api/ws`);
   ws.onopen = () => { $("#conn").textContent = "live"; $("#conn").className = "badge ok"; };
   ws.onclose = () => { $("#conn").textContent = "reconnecting…"; $("#conn").className = "badge warn"; setTimeout(connect, 2000); };
-  ws.onmessage = (ev) => { const data = JSON.parse(ev.data); jobs = data.jobs; currentId = data.current; renderJobs(); };
+  ws.onmessage = (ev) => {
+    const data = JSON.parse(ev.data);
+    jobs = data.jobs; currentId = data.current; renderJobs();
+    const wasRunning = tasks.some((t) => t.status === "running");
+    tasks = data.tasks || []; renderTasks();
+    if (wasRunning && !tasks.some((t) => t.status === "running") && $("#tab-bench").classList.contains("active")) loadBench();
+  };
 }
 
 function progressOf(job) {
@@ -124,7 +132,7 @@ async function loadSystem() {
   // models
   const model = $("#model");
   const prev = model.value;
-  model.innerHTML = system.models.map((m) => `<option value="${m.name}">${m.name} (×${m.scale})${m.installed ? "" : " – not installed"}</option>`).join("");
+  model.innerHTML = system.models.map((m) => `<option value="${m.name}">${m.name} (×${m.scale}${m.quant === "int8" ? ", INT8" : ""})${m.installed ? "" : " – not installed"}</option>`).join("");
   if (prev) model.value = prev;
   updateModelState();
   // gpus (none preselected)
@@ -315,6 +323,137 @@ document.addEventListener("click", async (ev) => {
   if (!id) return;
   await api(`api/uploads/${id}`, { method: "DELETE" });
   loadFiles();
+});
+
+// ------------------------------------------------------------------ benchmark & models tab
+const gib = (b) => (b / 2 ** 30).toFixed(2);
+const gibPerMp = (bpp) => ((bpp * 1e6) / 2 ** 30).toFixed(2);
+
+async function loadBench() {
+  system = await api("api/system");
+  const gpuSel = $("#bench-gpu");
+  const gpuPrev = gpuSel.value;
+  gpuSel.innerHTML = system.gpus.map((g) => `<option value="${g.index}">GPU ${g.index}: ${esc(g.name)} (${(g.memory_total_mb / 1024).toFixed(0)} GB)</option>`).join("");
+  if (gpuPrev) gpuSel.value = gpuPrev;
+  const modelSel = $("#bench-model");
+  const modelPrev = modelSel.value;
+  modelSel.innerHTML = system.models.filter((m) => m.installed || !m.fake).map((m) =>
+    `<option value="${m.name}">${m.name}${m.quant === "int8" ? " (INT8)" : ""}${m.installed ? "" : " – will be downloaded"}</option>`).join("");
+  if (modelPrev) modelSel.value = modelPrev;
+  renderModels();
+  const calib = await api("api/calibration");
+  $("#calib-table tbody").innerHTML = calib.models.map((m) => {
+    if (m.error) return `<tr><td>${esc(m.model)}</td><td colspan="6" class="hint">${esc(m.error)}</td></tr>`;
+    const c = m.calibration;
+    const source = !c ? "analytic estimate" : c.manual ? "manual" : `measured on ${esc(c.gpu)}${c.measured_at ? ", " + date(c.measured_at) : ""}`;
+    const tiles = m.gpus.map((g) => `GPU ${g.index}: ${g.error ? `<span class="bad">${esc(g.error)}</span>` : `${g.max_tile_side}² px (${(g.max_tile_pixels / 1e6).toFixed(2)} MP)${g.offload ? ", offload" : ""}`}`).join("<br>");
+    return `<tr><td>${esc(m.model)}</td><td>${source}</td>
+      <td>${gibPerMp(m.bytes_per_pixel)}${c ? ` <small class="hint">(est. ${gibPerMp(m.analytic_bytes_per_pixel)})</small>` : ""}</td>
+      <td>${gib(m.fixed_bytes)}</td>
+      <td><small>${gib(m.resident_bytes.no_offload)} GiB / ${gib(m.resident_bytes.offload)} GiB with offload</small></td>
+      <td><small>${tiles}</small></td>
+      <td class="actions"><button type="button" data-calib-edit="${esc(m.model)}" data-mp="${gibPerMp(m.bytes_per_pixel)}" data-fixed="${gib(m.fixed_bytes)}">Edit</button>
+        ${c ? `<button type="button" data-calib-reset="${esc(m.model)}">Reset</button>` : ""}</td></tr>`;
+  }).join("") || `<tr><td colspan="7" class="hint">No installed models.</td></tr>`;
+  $("#calib-hint").textContent = `Each GPU keeps ${calib.margin_gb} GB free on top of the estimate (VSR_VRAM_MARGIN_GB). Stored in ${calib.path}.`;
+  renderTasks();
+}
+
+function renderModels() {
+  const busy = tasks.some((t) => t.status === "running");
+  const devices = `<option value="cpu">CPU</option>` + system.gpus.map((g) => `<option value="${g.index}">GPU ${g.index}</option>`).join("");
+  $("#models-table tbody").innerHTML = system.models.map((m) => {
+    const actions = [];
+    if (!m.installed) actions.push(m.download === "downloading" ? "downloading…" : `<button type="button" data-model-download="${esc(m.name)}">Download</button>`);
+    if (m.int8_variant && !m.int8_installed) {
+      actions.push(`<select data-convert-device="${esc(m.name)}">${devices}</select> <button type="button" data-convert="${esc(m.name)}" ${busy ? "disabled" : ""}>Convert to INT8</button>`);
+    }
+    if (m.int8_installed) actions.push(`<span class="hint">INT8 copy: ${esc(m.int8_variant)}</span>`);
+    return `<tr><td>${esc(m.name)}${m.fake ? ' <small class="hint">(fake engine)</small>' : ""}</td><td>×${m.scale}</td>
+      <td>${m.installed ? (m.quant === "int8" ? "INT8 conv-rot" : m.quant === "bf16" ? "BF16" : esc(m.quant || "")) : `not installed${m.error ? ` – ${esc(m.error)}` : ""}`}</td>
+      <td>${m.wan_bytes ? bytes(m.wan_bytes) : ""}</td><td class="actions">${actions.join(" ")}</td></tr>`;
+  }).join("");
+}
+
+function renderTasks() {
+  const running = tasks.find((t) => t.status === "running");
+  const latest = running || tasks[0];
+  $("#task-cancel").classList.toggle("hidden", !running);
+  $("#bench-start").disabled = !!running;
+  const box = $("#task-box");
+  if (!latest) { box.classList.add("hidden"); } else {
+    box.classList.remove("hidden");
+    const p = latest.params || {};
+    const title = latest.kind === "bench" ? `Benchmark: ${esc(p.model)} on GPU ${p.gpu}` : `INT8 conversion: ${esc(p.model)} on ${p.device === "cpu" ? "CPU" : "GPU " + p.device}`;
+    const points = (latest.points || []).map((pt) => pt.oom
+      ? `<tr><td>${pt.size}²</td><td colspan="4" class="bad">out of memory</td></tr>`
+      : `<tr><td>${pt.size}² → ${pt.out_size}²</td><td>${(pt.pixels / 1e6).toFixed(3)} MP</td><td>${gib(pt.peak_bytes)} GiB</td><td>${pt.fps.toFixed(2)} fps</td><td>${pt.finite ? "ok" : '<span class="bad">NaN/Inf!</span>'}</td></tr>`).join("");
+    const r = latest.result || {};
+    const prog = latest.progress ? `<p><progress max="${latest.progress.total}" value="${latest.progress.done}" class="big"></progress></p>` : "";
+    let summary = "";
+    if (latest.kind === "bench" && r.bytes_per_pixel) {
+      summary = `<p>Fit: <b>${gibPerMp(r.bytes_per_pixel)} GiB per megapixel</b> + ${gib(r.fixed_bytes)} GiB fixed → max tile on this GPU ≈ ${Math.floor(Math.sqrt(r.max_tile_pixels))}² px input.
+        ${r.saved ? "Saved as calibration." : "Not saved."}</p>`;
+    } else if (latest.kind === "bench" && latest.status === "done") {
+      summary = `<p class="bad">Fewer than two sizes succeeded – calibration unchanged. Try smaller sizes.</p>`;
+    } else if (latest.kind === "convert" && r.output) {
+      summary = `<p>Wrote ${esc(r.output)} (${bytes(r.wan_bytes)}, ${r.layers} layers, worst weight error ${r.worst_error}) in ${dur(r.seconds)}.</p>`;
+    }
+    box.innerHTML = `<h2>${title} <span class="status st-${latest.status}">${latest.status}</span></h2>
+      ${latest.info?.gpu_name ? `<p class="hint">${esc(latest.info.gpu_name)} · offload ${latest.info.offload ? "on" : "off"}${latest.info.weights_bytes ? ` · weights ${gib(latest.info.weights_bytes)} GiB in VRAM` : ""}</p>` : ""}
+      ${prog}
+      ${points ? `<table><thead><tr><th>Tile (in → out)</th><th>Input</th><th>Peak VRAM above weights</th><th>Speed</th><th>Output</th></tr></thead><tbody>${points}</tbody></table>` : ""}
+      ${summary}
+      ${latest.error ? `<pre class="bad">${esc(latest.error)}</pre>` : ""}
+      <details ${running ? "open" : ""}><summary>log</summary><pre>${esc((latest.lines || []).join("\n"))}</pre></details>`;
+  }
+  $("#task-history tbody").innerHTML = tasks.filter((t) => t.status !== "running").map((t) => {
+    const r = t.result || {};
+    const res = t.kind === "bench" ? (r.bytes_per_pixel ? `${gibPerMp(r.bytes_per_pixel)} GiB/MP, ${(t.points || []).filter((p) => !p.oom).map((p) => `${p.size}²: ${p.fps.toFixed(2)} fps`).join(", ")}` : "")
+      : (r.output ? esc(r.output) : "");
+    return `<tr class="st-${t.status}"><td>${date(t.started)}</td><td>${t.kind === "bench" ? `bench ${esc(t.params.model)} GPU ${t.params.gpu}` : `convert ${esc(t.params.model)}`}</td>
+      <td><span class="status">${t.status}</span></td><td><small>${res}${t.error ? `<span class="bad">${esc(t.error.split("\n")[0])}</span>` : ""}</small></td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="hint">No tasks yet.</td></tr>`;
+  if (system && $("#tab-bench").classList.contains("active")) renderModels();
+}
+
+$("#bench-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const fd = new FormData(ev.target);
+  const body = {
+    gpu: Number(fd.get("gpu")), model: fd.get("model"), offload: fd.get("offload"), frames: Number(fd.get("frames")),
+    sizes: String(fd.get("sizes")).split(/[\s,]+/).filter(Boolean).map(Number), save: fd.get("save") === "on",
+  };
+  $("#bench-msg").textContent = "";
+  try { await api("api/bench", { method: "POST", body: JSON.stringify(body) }); $("#bench-msg").textContent = "started"; }
+  catch (err) { $("#bench-msg").textContent = err.message; }
+});
+$("#task-cancel").addEventListener("click", async () => {
+  if (!confirm("Cancel the running task?")) return;
+  try { await api("api/tasks/cancel", { method: "POST" }); } catch (err) { alert(err.message); }
+});
+document.addEventListener("click", async (ev) => {
+  const t = ev.target;
+  try {
+    if (t.dataset?.calibReset) {
+      if (!confirm(`Remove the calibration of ${t.dataset.calibReset} and use the analytic estimate again?`)) return;
+      await api(`api/calibration/${encodeURIComponent(t.dataset.calibReset)}`, { method: "DELETE" });
+      loadBench();
+    } else if (t.dataset?.calibEdit) {
+      const mp = prompt("VRAM per megapixel of model input (GiB):", t.dataset.mp);
+      if (mp === null) return;
+      const fixed = prompt("Fixed VRAM on top of the weights (GiB):", t.dataset.fixed);
+      if (fixed === null) return;
+      await api(`api/calibration/${encodeURIComponent(t.dataset.calibEdit)}`, { method: "PUT", body: JSON.stringify({ gib_per_megapixel: Number(mp), fixed_gib: Number(fixed) }) });
+      loadBench();
+    } else if (t.dataset?.convert) {
+      const device = $(`select[data-convert-device="${t.dataset.convert}"]`).value;
+      await api(`api/models/${encodeURIComponent(t.dataset.convert)}/convert`, { method: "POST", body: JSON.stringify({ device }) });
+    } else if (t.dataset?.modelDownload) {
+      await api(`api/models/${encodeURIComponent(t.dataset.modelDownload)}/download`, { method: "POST" });
+      setTimeout(loadBench, 1000);
+    }
+  } catch (err) { alert(err.message); }
 });
 
 connect();

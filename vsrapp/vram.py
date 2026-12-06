@@ -9,8 +9,9 @@ the Wan KV cache has a fixed number of reference slots.  It grows with the tile 
 * fixed: attention layout cache (<= 1 GiB) + gather buffer (<= 1 GiB) + CUDA context
 * resident weights: everything without offload, roughly one Wan block + Flash with offload
 
-The analytical numbers are a starting point; ``python -m vsrapp.cli bench`` measures the real
-peak on a GPU and stores per-bundle calibration that overrides them.
+The analytical numbers are a starting point; the benchmark (web UI "Benchmark" tab or
+``python -m vsrapp bench``) measures the real peak on a GPU and stores a per-bundle calibration
+that overrides them.
 """
 
 import json
@@ -58,11 +59,33 @@ def load_calibration():
         return {}
 
 
-def save_calibration(bundle, bytes_per_pixel, fixed_bytes):
-    data = load_calibration()
-    data[bundle] = {"bytes_per_pixel": bytes_per_pixel, "fixed_bytes": fixed_bytes}
+def _write(data):
     config.CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
-    config.CALIBRATION_PATH.write_text(json.dumps(data, indent=2))
+    tmp = config.CALIBRATION_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    tmp.replace(config.CALIBRATION_PATH)
+
+
+def save_calibration(bundle, bytes_per_pixel, fixed_bytes, meta=None):
+    data = load_calibration()
+    data[bundle] = {"bytes_per_pixel": float(bytes_per_pixel), "fixed_bytes": float(fixed_bytes), **(meta or {})}
+    _write(data)
+    log.info("VRAM calibration for %s: %.0f B/px, fixed %.2f GiB", bundle, bytes_per_pixel, fixed_bytes / GIB)
+
+
+def set_calibration(bundle, bytes_per_pixel, fixed_bytes):
+    """Manual override from the UI (GiB per megapixel is converted by the caller)."""
+    if bytes_per_pixel <= 0 or fixed_bytes < 0:
+        raise ValueError("bytes_per_pixel must be > 0 and fixed_bytes >= 0")
+    save_calibration(bundle, bytes_per_pixel, fixed_bytes, meta={"manual": True})
+
+
+def delete_calibration(bundle):
+    data = load_calibration()
+    if data.pop(bundle, None) is None:
+        raise KeyError(bundle)
+    _write(data)
+    log.info("VRAM calibration for %s removed; using the analytic estimate", bundle)
 
 
 def cost_model(spec):
@@ -73,10 +96,10 @@ def cost_model(spec):
     return analytic_bytes_per_pixel(spec), FIXED_OVERHEAD
 
 
-def max_tile_pixels(spec, gpus, offload_setting="auto", margin_gb=None):
+def max_tile_pixels(spec, gpus, offload_setting="auto", margin_gb=None, cost=None):
     """Largest tile (model-input pixels) that fits on the smallest selected GPU."""
     margin = (config.VRAM_MARGIN_GB if margin_gb is None else margin_gb) * GIB
-    per_pixel, fixed = cost_model(spec)
+    per_pixel, fixed = cost or cost_model(spec)
     budgets = []
     for gpu in gpus:
         total = gpu.memory_total_mb * 1024**2
@@ -88,3 +111,31 @@ def max_tile_pixels(spec, gpus, offload_setting="auto", margin_gb=None):
     pixels = int(budget / per_pixel)
     # keep tiles at least 256x256 so the model's local windows have context
     return max(pixels, 256 * 256)
+
+
+def report(spec, gpu_list, offload_setting="auto"):
+    """Calibration state of one bundle + the resulting max tile per GPU (for the UI)."""
+    calibration = load_calibration().get(spec.name)
+    per_pixel, fixed = cost_model(spec)
+    per_gpu = []
+    for gpu in gpu_list:
+        entry = {"index": gpu.index, "name": gpu.name, "memory_total_mb": gpu.memory_total_mb,
+                 "offload": offload_for(gpu.memory_total_mb, offload_setting)}
+        try:
+            pixels = max_tile_pixels(spec, [gpu], offload_setting)
+            entry.update(max_tile_pixels=pixels, max_tile_side=int(pixels**0.5))
+        except ValueError as error:
+            entry["error"] = str(error)
+        per_gpu.append(entry)
+    return {
+        "model": spec.name,
+        "calibrated": calibration is not None,
+        "calibration": calibration,
+        "bytes_per_pixel": per_pixel,
+        "fixed_bytes": fixed,
+        "analytic_bytes_per_pixel": analytic_bytes_per_pixel(spec),
+        "analytic_fixed_bytes": FIXED_OVERHEAD,
+        "resident_bytes": {"offload": resident_bytes(spec, True), "no_offload": resident_bytes(spec, False)},
+        "margin_bytes": config.VRAM_MARGIN_GB * GIB,
+        "gpus": per_gpu,
+    }

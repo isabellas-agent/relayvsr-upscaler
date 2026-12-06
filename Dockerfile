@@ -1,6 +1,7 @@
 # Relay-VSR upscaler: FastAPI web UI + multi-GPU worker processes.
 # cu128 needs NVIDIA driver >= 570; for newer drivers build with TORCH_INDEX=.../cu132 TORCH_VERSION=2.15.0.
 # GPUs come from the NVIDIA Container Toolkit; the "video" capability is needed for NVENC.
+# gcc: Triton (used by comfy-kitchen's INT8 kernels when its CUDA backend is unavailable) JIT-builds a launcher.
 FROM python:3.12-slim-bookworm
 
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu128
@@ -14,11 +15,12 @@ ENV PYTHONUNBUFFERED=1 \
     VSR_DATA_DIR=/data \
     VSR_MODELS_DIR=/models \
     VSR_SCRATCH_DIR=/dev/shm/relayvsr \
+    VSR_LOG_LEVEL=INFO \
     HF_HOME=/models/.hf-cache
 
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99sandbox \
  && apt-get update \
- && apt-get install -y --no-install-recommends tini \
+ && apt-get install -y --no-install-recommends tini gcc libc6-dev \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=ghcr.io/astral-sh/uv:0.11 /uv /usr/local/bin/uv

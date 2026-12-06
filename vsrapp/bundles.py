@@ -55,16 +55,20 @@ def discover():
     found = {}
     if config.MODELS_DIR.is_dir():
         for directory in sorted(config.MODELS_DIR.iterdir()):
+            if directory.name.startswith(".") or directory.name.endswith(".converting"):
+                continue
             try:
                 info = inspect_bundle(directory)
             except Exception as error:  # mixed scales etc.
                 log.warning("Skipping %s: %s", directory, error)
                 continue
             if info is not None:
-                found[directory.name] = {"name": directory.name, "scale": info.scale, "installed": True}
+                found[directory.name] = {"name": directory.name, "scale": info.scale, "installed": True,
+                                         "quant": _quant(info.wan_path),
+                                         "wan_bytes": info.wan_path.stat().st_size}
     if config.FAKE_ENGINE:
         for name, (_, _, scale) in CATALOGUE.items():
-            found.setdefault(name, {"name": name, "scale": scale, "installed": True, "fake": True})
+            found.setdefault(name, {"name": name, "scale": scale, "installed": True, "fake": True, "quant": "bf16"})
     for name, (_, _, scale) in CATALOGUE.items():
         if name not in found:
             state = _download_state.get(name, {})
@@ -75,7 +79,30 @@ def discover():
                 "download": state.get("status"),
                 "error": state.get("error"),
             }
+    from .convert import int8_name
+
+    for name, info in found.items():
+        if info.get("installed") and info.get("quant") == "bf16" and not info.get("fake"):
+            info["int8_variant"] = int8_name(name)
+            info["int8_installed"] = int8_name(name) in found and found[int8_name(name)].get("installed", False)
     return found
+
+
+_quant_cache = {}
+
+
+def _quant(wan_path):
+    """'int8' or 'bf16', cached per file (mtime) - discover() runs on every /api/system call."""
+    from .convert import is_int8
+
+    key = (str(wan_path), wan_path.stat().st_mtime_ns)
+    if key not in _quant_cache:
+        try:
+            _quant_cache[key] = "int8" if is_int8(wan_path) else "bf16"
+        except Exception as error:
+            log.warning("cannot read %s: %s", wan_path, error)
+            return "unknown"
+    return _quant_cache[key]
 
 
 def resolve(name):

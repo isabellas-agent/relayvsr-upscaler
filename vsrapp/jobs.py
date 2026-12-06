@@ -120,6 +120,9 @@ class JobRunner:
         self._wake = threading.Event()
         self._stop = False
         self._live_progress = {}
+        # held while a job runs and while a GPU maintenance task (benchmark) runs
+        self.gpu_lock = threading.Lock()
+        self.waiting_for_task = False
         self._thread = threading.Thread(target=self._loop, name="job-runner", daemon=True)
 
     def start(self):
@@ -134,12 +137,15 @@ class JobRunner:
     def enqueue(self, raw_settings):
         settings = job_settings.normalize(raw_settings)
         job = self.store.create(settings)
+        log.info("job %s queued: %s, mode %s, model %s, GPUs %s", job["id"], settings["input"], settings["mode"],
+                 settings["model"], settings["gpus"])
         self._wake.set()
         return job
 
     def pause(self, job_id):
         job = self._require(job_id)
         if job_id == self.current and job["status"] == "running":
+            log.info("job %s: pause requested", job_id)
             self.store.update(job_id, status="pausing")
             self._pause.set()
         else:
@@ -152,10 +158,12 @@ class JobRunner:
         # resumed jobs go to the front of the queue
         first = min([j["position"] for j in self.store.list()] or [time.time()])
         self.store.update(job_id, status="queued", position=first - 1, error=None)
+        log.info("job %s: %s -> queued (front)", job_id, job["status"])
         self._wake.set()
 
     def abort(self, job_id):
         job = self._require(job_id)
+        log.info("job %s: abort requested (%s)", job_id, job["status"])
         if job_id == self.current and job["status"] in ACTIVE:
             self.store.update(job_id, status="aborting")
             self._abort.set()
@@ -173,6 +181,7 @@ class JobRunner:
             raise ValueError("abort the queued job before deleting it")
         _cleanup_job_files(job_id)
         self.store.delete(job_id)
+        log.info("job %s removed", job_id)
 
     def move(self, job_id, direction):
         jobs = [j for j in self.store.list() if j["status"] == "queued"]
@@ -211,7 +220,18 @@ class JobRunner:
                 self._wake.wait(2)
                 self._wake.clear()
                 continue
-            self._run(job)
+            if not self.gpu_lock.acquire(timeout=2):
+                if not self.waiting_for_task:
+                    log.info("job %s waits for the running benchmark to finish", job["id"])
+                self.waiting_for_task = True
+                continue
+            self.waiting_for_task = False
+            try:
+                self._run(job)
+            except Exception:  # never let the runner thread die
+                log.exception("job runner error")
+            finally:
+                self.gpu_lock.release()
 
     def _run(self, job):
         job_id = job["id"]
@@ -225,10 +245,15 @@ class JobRunner:
         def report(state, progress):
             self.store.update(job_id, state=state, progress=progress)
 
+        started = time.time()
+        log.info("job %s started (input %s, mode %s, model %s, GPUs %s)", job_id, job["settings"]["input"],
+                 job["settings"]["mode"], job["settings"]["model"], job["settings"]["gpus"])
         try:
             pipeline = Pipeline(job_id, job["settings"], job["state"], report, self._pause, self._abort)
             outcome = pipeline.run()
             status = {"done": "done", "paused": "paused", "aborted": "aborted"}[outcome]
+            log.info("job %s %s after %.0f s (%s frames written)", job_id, status, time.time() - started,
+                     pipeline.state.get("frames_written"))
             fields = {"status": status, "state": pipeline.state}
             if status == "done":
                 fields["progress"] = {**pipeline.progress, "phase": "done"}
@@ -236,7 +261,7 @@ class JobRunner:
             if status == "aborted":
                 _cleanup_job_files(job_id)
         except Exception as error:
-            log.exception("job %s failed", job_id)
+            log.exception("job %s failed after %.0f s", job_id, time.time() - started)
             current = self.store.get(job_id)
             if current and current["status"] == "aborting":
                 self.store.update(job_id, status="aborted")

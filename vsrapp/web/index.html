@@ -13,6 +13,7 @@
     <button data-tab="jobs" class="active">Jobs</button>
     <button data-tab="new">New job</button>
     <button data-tab="files">Files</button>
+    <button data-tab="bench">Benchmark &amp; models</button>
   </nav>
   <span id="conn" class="badge">connecting…</span>
 </header>
@@ -137,6 +138,56 @@
       <table id="uploads-table" class="files"><thead><tr><th><input type="checkbox" data-all="uploads"></th><th>Name</th><th>Size</th><th>Date</th><th></th></tr></thead><tbody></tbody></table>
       <div id="partials"></div>
       <p class="hint">Nothing is deleted automatically. Files used by a queued, running, paused or failed job are locked.</p>
+    </div>
+  </section>
+
+  <!-- ======================================================= Benchmark & models -->
+  <section id="tab-bench" class="tab">
+    <form id="bench-form" class="card">
+      <h2>GPU benchmark / VRAM calibration</h2>
+      <p class="hint">Runs the model on random square tiles of increasing size on one GPU and measures peak VRAM and speed.
+        The fitted line (VRAM per megapixel of model input + fixed part) becomes the model's calibration, which sizes the spatial tiles of every job.
+        Only one GPU task runs at a time and never while a job runs (pause the job first); queued jobs wait for it.</p>
+      <div class="row">
+        <label>GPU <select name="gpu" id="bench-gpu"></select></label>
+        <label>Model <select name="model" id="bench-model"></select></label>
+        <label>Weight offload <select name="offload"><option value="auto">auto (off on ≥32 GB)</option><option value="on">on</option><option value="off">off</option></select></label>
+        <label>Tile sizes px (input side) <input type="text" name="sizes" value="256 384 512 640 768" size="22"></label>
+        <label>Frames per size <input type="number" name="frames" value="6" min="2" max="64"></label>
+        <label class="check"><input type="checkbox" name="save" checked> Save as calibration</label>
+      </div>
+      <div class="row actions">
+        <button type="submit" class="primary" id="bench-start">Run benchmark</button>
+        <button type="button" id="task-cancel" class="danger hidden">Cancel task</button>
+        <span id="bench-msg"></span>
+      </div>
+    </form>
+
+    <div id="task-box" class="card hidden"></div>
+
+    <div class="card">
+      <h2>VRAM calibration</h2>
+      <table id="calib-table">
+        <thead><tr><th>Model</th><th>Source</th><th>GiB / megapixel</th><th>Fixed GiB</th><th>Weights in VRAM</th><th>Max tile per GPU (auto offload)</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint" id="calib-hint"></p>
+    </div>
+
+    <div class="card">
+      <h2>Models</h2>
+      <table id="models-table">
+        <thead><tr><th>Model</th><th>Scale</th><th>Weights</th><th>Wan size</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="hint">INT8 conv-rotation (comfy-kitchen kernels, Ampere or newer) roughly halves the Wan weights (9.4 → ~5 GB): less VRAM without offload,
+        half the PCIe traffic with offload. Quality is close to BF16 but not identical – compare on a short clip.
+        Conversion runs on the CPU by default (several minutes, no VRAM) and adds a separate <code>…_INT8</code> model; run the benchmark for it afterwards.</p>
+    </div>
+
+    <div class="card">
+      <h2>Task history</h2>
+      <table id="task-history"><thead><tr><th>Started</th><th>Task</th><th>Status</th><th>Result</th></tr></thead><tbody></tbody></table>
     </div>
   </section>
 </main>

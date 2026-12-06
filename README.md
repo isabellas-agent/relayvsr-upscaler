@@ -37,6 +37,9 @@ ComfyUI removed (`vsrapp/model/`).
   - Uploads are chunked and resumable, so multi-GB files and reverse-proxy body-size limits are not a problem.
   - Downloads support HTTP Range.
   - The file manager shows disk usage and supports single and bulk delete. Files used by jobs are locked. Nothing is deleted automatically.
+- **Benchmark & models tab**: GPU benchmark (peak VRAM and fps per tile size), VRAM calibration (view, edit, reset), model download and INT8 conversion.
+- **INT8 weights** (optional): BF16 bundles can be converted to INT8 conv-rotation weights, which roughly halves the Wan weights (9.4 → ~5 GB).
+- **Logging to stdout** from every process (server, GPU workers, benchmark/conversion tasks), so `docker logs relayvsr` shows the whole story.
 
 ## Run
 
@@ -72,17 +75,50 @@ Model weights are downloaded from Hugging Face into `/models` when a job first n
 | `VSR_RAM_BUDGET_GB` (20) | host RAM for in-flight chunk buffers. Drives auto `chunk_len` |
 | `VSR_VRAM_MARGIN_GB` (3) | VRAM kept free per GPU |
 | `VSR_SEGMENT_FRAMES` (600) | frames per output segment. This is the resume granularity |
+| `VSR_LOG_LEVEL` (INFO) | `DEBUG` adds per-unit tile details and per-chunk ROI boxes |
 
-## VRAM calibration (recommended once per GPU type)
+## Benchmark and VRAM calibration (recommended once per GPU type and model)
 
-Auto tiling starts from an analytic estimate. For the 4× weights this is about 27 GB per megapixel of model-input tile, mostly the Wan KV cache. Measure the real numbers on your cards:
+Auto tiling starts from an analytic estimate. For the 4× weights this is about 27 GB per megapixel of model-input tile,
+mostly the Wan KV cache. Measure the real numbers in the web UI: **Benchmark & models → Run benchmark** (pick the GPU,
+model, offload and tile sizes). The benchmark loads the model on that GPU in a separate process, runs random tiles of
+increasing size, and shows peak VRAM, fps and whether the output is finite for each size. With "Save as calibration"
+the fitted line is stored in `/data/vram_calibration.json` and auto tiling uses it from then on. The
+calibration table shows each model's current numbers and the resulting max tile per GPU, and lets you edit them by
+hand or reset to the estimate.
+
+Only one GPU task runs at a time. It is refused while a job runs (pause the job first, which frees the VRAM), and
+queued jobs wait until it finishes. The same benchmark is available on the command line:
 
 ```bash
-docker exec -it relayvsr python -m vsrapp bench --gpu 1 --model RelayVSR_X4
+docker exec -it relayvsr python -m vsrapp bench --gpu 1 --model RelayVSR_X4 [--sizes 256 512 768] [--no-save]
 ```
 
-This writes `/data/vram_calibration.json`, and auto tiling uses it from then on. If a job still runs out of memory, set
-the grid manually (Advanced → grid cols/rows) or raise the input downscale.
+If a job still runs out of memory, set the grid manually (Advanced → grid cols/rows) or raise the input downscale.
+
+## INT8 weights
+
+**Benchmark & models → Convert to INT8** (or `python -m vsrapp convert RelayVSR_X4 [--device cpu|<gpu>]`) writes a
+new bundle `RelayVSR_X4_INT8` next to the original; it then shows up as its own model in the job form. The format is
+the same as the ComfyUI plugin's `convert_to_int8_convrot.py`: only the attention/FFN linear layers in the Wan blocks
+are quantized (per-row INT8 with a 256-group Hadamard rotation), everything else and the Flash decoder stay as they
+are. The kernels come from the standalone [`comfy-kitchen`](https://pypi.org/project/comfy-kitchen/) package (CUDA
+backend, Triton fallback; needs compute capability 8.0+, i.e. Ampere or newer).
+
+- Conversion runs on the CPU by default (minutes, no VRAM). Each layer's quantization error is checked.
+- When a GPU worker loads an INT8 bundle it logs the available comfy-kitchen backends and compares one INT8 GEMM with
+  a dequantized GEMM. If that check fails the job stops with a clear error instead of producing garbage.
+- Calibration is per model, so run the benchmark for the `_INT8` model too.
+- Quality is close to BF16 but not identical. Compare on a short clip before converting a long video.
+
+## Logs
+
+Everything goes to the container's stdout: `docker logs -f relayvsr`. Each line names its process (`server`,
+`gpu0-worker`, `bench-task`, ...). The log includes start-up configuration (GPUs, models, free scratch space), job
+lifecycle, resolved job settings, worker load times and VRAM, per-unit timings, encoder settings and segments, ROI
+fallbacks, muxing, and full tracebacks for every failure, including the exit code of a GPU worker that dies
+(`-9` usually means the host ran out of RAM). Segfaults inside CUDA kernels print a Python stack trace through
+`faulthandler`. Each job's own log is also in `/data/jobs/<id>/job.log` and behind the job's **Log** button.
 
 ## CLI
 
@@ -90,6 +126,8 @@ the grid manually (Advanced → grid cols/rows) or raise the input downscale.
 python -m vsrapp upscale /data/uploads/clip.mp4 --gpus 0 1 --mode sbs --preset quest3_8k
 python -m vsrapp gpus
 python -m vsrapp download RelayVSR_X2
+python -m vsrapp convert RelayVSR_X4            # -> RelayVSR_X4_INT8
+python -m vsrapp bench --gpu 0 --model RelayVSR_X4_INT8
 ```
 
 ## Development (no GPU needed)

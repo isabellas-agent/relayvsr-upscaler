@@ -197,6 +197,8 @@ class SegmentWriter:
         stream.time_base = self._time_base  # the muxer may change stream.time_base later
         self._stream = stream
         self._pts = 0
+        log.info("encoder: segment %s, %s %dx%d @ %s fps, options %s", path.name, self.codec, self.width,
+                 self.height, float(self.rate), self.options)
 
     def _close(self):
         if self._output is None:
@@ -205,6 +207,7 @@ class SegmentWriter:
             self._output.mux(packet)
         self._output.close()
         name = self.segment_name(self.index)
+        log.info("encoder: segment %s closed (%d frames)", name, self.frames_in_segment)
         self._output = None
         self.index += 1
         self.frames_in_segment = 0
@@ -234,7 +237,8 @@ class SegmentWriter:
                     self._output.mux(packet)
                 self.frames_in_segment += 1
         except BaseException as error:  # surfaced to the producer through _raise()
-            log.exception("encoder failed")
+            log.exception("encoder %s failed (segment %d, %dx%d, options %s)", self.codec, self.index,
+                          self.width, self.height, self.options)
             self._error = error
         finally:
             if self._output is not None:
@@ -261,6 +265,8 @@ def finalize(segment_paths, source, output_path, hvc1=True):
         aout = transcoder = resampler = None
         rate = 48000
         if audio_in is not None:
+            log.info("audio: %s %s Hz -> %s", audio_in.codec_context.name, audio_in.codec_context.sample_rate,
+                     "copy" if audio_in.codec_context.name in MP4_AUDIO_COPY else "aac")
             if audio_in.codec_context.name in MP4_AUDIO_COPY:
                 aout = out.add_stream_from_template(audio_in)
             else:

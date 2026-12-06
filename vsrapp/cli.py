@@ -2,7 +2,8 @@
 
   python -m vsrapp.cli serve [--host 0.0.0.0 --port 8000]
   python -m vsrapp.cli upscale INPUT --gpus 0 1 [--mode sbs] [--preset quest3_8k] [...]
-  python -m vsrapp.cli bench --gpu 0 [--model RelayVSR_X4]      # VRAM calibration
+  python -m vsrapp.cli bench --gpu 0 [--model RelayVSR_X4]      # speed + VRAM calibration
+  python -m vsrapp.cli convert RelayVSR_X4 [--device cpu|<gpu index>]   # -> RelayVSR_X4_INT8
   python -m vsrapp.cli download RelayVSR_X4
   python -m vsrapp.cli gpus
 """
@@ -12,7 +13,6 @@ import json
 import logging
 import sys
 import threading
-import time
 import uuid
 
 
@@ -42,8 +42,13 @@ def main(argv=None):
     bench.add_argument("--gpu", type=int, required=True)
     bench.add_argument("--model", default="RelayVSR_X4")
     bench.add_argument("--offload", default="auto", choices=["auto", "on", "off"])
-    bench.add_argument("--sizes", type=int, nargs="+", default=[256, 384, 512, 640])
+    bench.add_argument("--sizes", type=int, nargs="+", default=[256, 384, 512, 640, 768])
     bench.add_argument("--frames", type=int, default=6)
+    bench.add_argument("--no-save", action="store_true", help="measure only, keep the current calibration")
+
+    conv = sub.add_parser("convert", help="convert a BF16 bundle to INT8 conv-rotation weights")
+    conv.add_argument("model")
+    conv.add_argument("--device", default="cpu", help="cpu or a GPU index")
 
     dl = sub.add_parser("download")
     dl.add_argument("model")
@@ -51,16 +56,21 @@ def main(argv=None):
     sub.add_parser("gpus")
 
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from . import logs
+
+    logs.setup(args.command)
 
     if args.command == "serve":
         import uvicorn
 
-        uvicorn.run("vsrapp.server:app", host=args.host, port=args.port, log_level="info")
+        uvicorn.run("vsrapp.server:app", host=args.host, port=args.port,
+                    log_level=logging.getLevelName(logs.level()).lower())
     elif args.command == "upscale":
         return _upscale(args)
     elif args.command == "bench":
         return _bench(args)
+    elif args.command == "convert":
+        return _convert(args)
     elif args.command == "download":
         from . import bundles
 
@@ -106,48 +116,31 @@ def _upscale(args):
 
 def _bench(args):
     """Run the real engine on random tiles of increasing size and fit bytes/pixel + fixed."""
-    import os
+    from . import bench
 
-    from . import bundles, gpus, vram
+    def emit(message):
+        if message["type"] == "result":
+            print(json.dumps({k: v for k, v in message.items() if k != "type"}, indent=2))
 
-    gpu = gpus.by_index([args.gpu])[0]
-    os.environ["CUDA_VISIBLE_DEVICES"] = gpu.uuid
-    import torch
+    result = bench.run({"gpu": args.gpu, "model": args.model, "offload": args.offload, "sizes": args.sizes,
+                        "frames": args.frames, "save": not args.no_save}, emit)
+    return 0 if result.get("points", 0) >= 2 else 1
 
-    from .model.runtime import RelayVSREngine
 
-    info = bundles.ensure(args.model)
-    offload = vram.offload_for(gpu.memory_total_mb, args.offload)
-    device = torch.device("cuda:0")
-    engine = RelayVSREngine(info, dtype="bf16", offload=offload, device=device)
-    with torch.inference_mode():
-        engine.load()
-    torch.cuda.synchronize()
-    base = torch.cuda.memory_allocated(device)
-    points = []
-    for size in args.sizes:
-        torch.cuda.reset_peak_memory_stats(device)
-        frames = [torch.randint(0, 255, (3, size, size), dtype=torch.uint8) for _ in range(args.frames)]
-        started = time.perf_counter()
-        try:
-            with torch.inference_mode():
-                for _ in engine.restore(frames, 0, info.scale, len(frames), postprocess=lambda p: None):
-                    pass
-        except torch.cuda.OutOfMemoryError:
-            print(f"{size}x{size}: out of memory")
-            break
-        torch.cuda.synchronize()
-        peak = torch.cuda.max_memory_allocated(device) - base
-        seconds = time.perf_counter() - started
-        points.append((size * size, peak))
-        print(f"{size}x{size}: peak {peak / 1024**3:.2f} GiB above weights, {args.frames / seconds:.2f} fps")
-        torch.cuda.empty_cache()
-    if len(points) >= 2:
-        (p0, b0), (p1, b1) = points[0], points[-1]
-        per_pixel = (b1 - b0) / (p1 - p0)
-        fixed = max(0.0, b0 - per_pixel * p0) + 0.5 * 1024**3  # + CUDA context / fragmentation
-        vram.save_calibration(args.model, per_pixel * 1.1, fixed)
-        print(json.dumps({"bytes_per_pixel": per_pixel * 1.1, "fixed_bytes": fixed}, indent=2))
+def _convert(args):
+    from . import config
+    from .tasks import _convert as convert_task
+
+    config.ensure_dirs()
+
+    def emit(message):
+        if message["type"] == "progress":
+            print(f"\r{message['text']}   ", end="", file=sys.stderr, flush=True)
+        elif message["type"] == "result":
+            print(file=sys.stderr)
+            print(json.dumps({k: v for k, v in message.items() if k != "type"}, indent=2))
+
+    convert_task({"model": args.model, "device": args.device}, emit)
     return 0
 
 

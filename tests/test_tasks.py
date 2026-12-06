@@ -1,0 +1,157 @@
+"""INT8 conversion/loading, benchmark + calibration API (fake engine, CPU only)."""
+
+import importlib
+import json
+import sys
+import time
+
+import pytest
+import torch
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+BLOCK_LINEARS = ("attn1.to_q", "attn1.to_k", "attn1.to_v", "attn1.to_out.0",
+                 "attn2.to_q", "attn2.to_k", "attn2.to_v", "attn2.to_out.0", "ffn.net.0.proj", "ffn.net.2")
+
+
+def make_tiny_bundle(directory, layers=2, dim=256):
+    """A structurally valid x4 bundle with small random weights (metadata as the official files)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    g = torch.Generator().manual_seed(0)
+    wan = {"lq_proj.conv1.weight": torch.randn(8, 3 * 16 * 16, 1, 1, generator=g).bfloat16(),
+           "proj_out.weight": torch.randn(64, dim, generator=g).bfloat16()}
+    for i in range(layers):
+        for name in BLOCK_LINEARS:
+            out_dim = 2 * dim if name == "ffn.net.0.proj" else dim
+            in_dim = 2 * dim if name == "ffn.net.2" else dim
+            wan[f"blocks.{i}.{name}.weight"] = torch.randn(out_dim, in_dim, generator=g).bfloat16()
+            wan[f"blocks.{i}.{name}.bias"] = torch.randn(out_dim, generator=g).bfloat16()
+        wan[f"blocks.{i}.norm2.weight"] = torch.ones(dim).bfloat16()
+    save_file(wan, str(directory / "wan.safetensors"), metadata={
+        "format": "refvsr-wan-v1", "config": json.dumps({"num_layers": layers, "lq_proj_hidden_dim1": 8})})
+    flash = {"backbone.blocks.0.attention.key.weight": torch.randn(128, 512, generator=g).bfloat16()}
+    save_file(flash, str(directory / "flash.safetensors"), metadata={"format": "refvsr-flash-v1", "config": "{}"})
+    return wan
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("VSR_FAKE_ENGINE", "1")
+    monkeypatch.setenv("VSR_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("VSR_MODELS_DIR", str(tmp_path / "models"))
+    monkeypatch.setenv("VSR_SCRATCH_DIR", str(tmp_path / "scratch"))
+    monkeypatch.setenv("VSR_AUTO_DOWNLOAD", "0")
+    import vsrapp.config
+
+    importlib.reload(vsrapp.config)
+    vsrapp.config.ensure_dirs()
+    for name in ("bundles", "gpus", "vram", "pipeline", "jobs", "tasks", "server"):
+        module = sys.modules.get(f"vsrapp.{name}")
+        if module:
+            importlib.reload(module)
+    return tmp_path
+
+
+def test_int8_convert_and_load(env):
+    from vsrapp import convert
+    from vsrapp.model.checkpoints import inspect_bundle
+    from vsrapp.model.weights import Checkpoint, _get
+
+    src, dst = env / "models" / "Tiny_X4", env / "models" / "Tiny_X4_INT8"
+    original = make_tiny_bundle(src)
+    progress = []
+    result = convert.convert(src, dst, "cpu", lambda done, total, text: progress.append(done))
+    assert result["layers"] == 20 and progress and progress[-1] == len(original)
+    info = inspect_bundle(dst)
+    assert info is not None and info.scale == 4 and convert.is_int8(info.wan_path)
+    assert not convert.is_int8(src / "wan.safetensors")
+    assert not (env / "models" / "Tiny_X4_INT8.converting").exists()
+    assert info.wan_path.stat().st_size < (src / "wan.safetensors").stat().st_size * 0.7
+
+    x = torch.randn(16, 256, dtype=torch.bfloat16)
+    with safe_open(str(info.wan_path), framework="pt", device="cpu") as handle:
+        checkpoint = Checkpoint(handle)
+        weight = _get(checkpoint, "blocks.1.attn1.to_q.weight", "cpu", torch.bfloat16)
+        bias = _get(checkpoint, "blocks.1.attn1.to_q.bias", "cpu", torch.bfloat16)
+        plain = _get(checkpoint, "proj_out.weight", "cpu", torch.bfloat16)
+    assert type(weight).__name__ == "QuantizedTensor" and type(plain).__name__ == "Tensor"
+    assert torch.equal(bias, original["blocks.1.attn1.to_q.bias"])
+    reference = F.linear(x.float(), original["blocks.1.attn1.to_q.weight"].float())
+    error = (F.linear(x, weight).float() - reference).norm() / reference.norm()
+    assert error < 0.05
+    # block offload path: staging buffer + copy_ keep the quantized layout
+    staging = torch.empty_like(weight, device="cpu")
+    staging.copy_(weight)
+    assert torch.allclose(F.linear(x, staging).float(), F.linear(x, weight).float())
+
+    with pytest.raises(ValueError):
+        convert.convert(dst, env / "models" / "again", "cpu")
+
+
+def wait_task(client, timeout=90):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        tasks = client.get("/api/tasks").json()
+        if tasks and tasks[0]["status"] != "running":
+            return tasks[0]
+        time.sleep(0.3)
+    raise AssertionError("task did not finish")
+
+
+def test_bench_calibration_and_convert_api(env):
+    from fastapi.testclient import TestClient
+
+    from vsrapp import server
+
+    make_tiny_bundle(env / "models" / "Tiny_X4")
+    with TestClient(server.app) as client:
+        models = {m["model"]: m for m in client.get("/api/calibration").json()["models"]}
+        assert models["RelayVSR_X4"]["calibrated"] is False
+        assert [g["index"] for g in models["RelayVSR_X4"]["gpus"]] == [0, 1]
+        cmp_tile, rtx_tile = (g["max_tile_pixels"] for g in models["RelayVSR_X4"]["gpus"])
+        assert cmp_tile > rtx_tile  # 64 GB card fits bigger tiles than the 24 GB card
+
+        # benchmark -> calibration (fake engine: timed bicubic + analytic peaks)
+        task = client.post("/api/bench", json={"gpu": 1, "model": "RelayVSR_X4", "sizes": [64, 128, 192],
+                                               "frames": 2}).json()
+        assert task["status"] == "running" and task["uses_gpu"]
+        assert client.post("/api/bench", json={"gpu": 0, "sizes": [64, 128]}).status_code == 400  # one at a time
+        done = wait_task(client)
+        assert done["status"] == "done", done
+        assert [p["size"] for p in done["points"]] == [64, 128, 192]
+        assert done["result"]["saved"] and done["result"]["bytes_per_pixel"] > 0
+        calib = {m["model"]: m for m in client.get("/api/calibration").json()["models"]}["RelayVSR_X4"]
+        assert calib["calibrated"] and calib["calibration"]["gpu"] == "Fake RTX 3090"
+        assert len(calib["calibration"]["points"]) == 3
+
+        # manual edit and reset
+        assert client.put("/api/calibration/RelayVSR_X4", json={"gib_per_megapixel": 30, "fixed_gib": 2}).status_code == 200
+        calib = {m["model"]: m for m in client.get("/api/calibration").json()["models"]}["RelayVSR_X4"]
+        assert calib["calibration"]["manual"] and abs(calib["bytes_per_pixel"] * 1e6 / 2**30 - 30) < 1e-6
+        assert client.delete("/api/calibration/RelayVSR_X4").status_code == 200
+        assert client.delete("/api/calibration/RelayVSR_X4").status_code == 404
+
+        # a running job holds the GPU lock: GPU tasks are refused, CPU conversion is not
+        assert server.runner.gpu_lock.acquire(timeout=5)
+        try:
+            response = client.post("/api/bench", json={"gpu": 0, "sizes": [64, 128]})
+            assert response.status_code == 400 and "job" in response.json()["detail"]
+            system = {m["name"]: m for m in client.get("/api/system").json()["models"]}
+            assert system["Tiny_X4"]["quant"] == "bf16" and system["Tiny_X4"]["int8_installed"] is False
+            task = client.post("/api/models/Tiny_X4/convert", json={"device": "cpu"}).json()
+            assert task["kind"] == "convert" and not task["uses_gpu"]
+            done = wait_task(client)
+        finally:
+            server.runner.gpu_lock.release()
+        assert done["status"] == "done", done
+        system = {m["name"]: m for m in client.get("/api/system").json()["models"]}
+        assert system["Tiny_X4_INT8"]["quant"] == "int8" and system["Tiny_X4"]["int8_installed"] is True
+        assert client.post("/api/models/Tiny_X4_INT8/convert", json={}).status_code == 400
+
+        assert client.post("/api/bench", json={"gpu": 0, "model": "Nope", "sizes": [64, 128]}).status_code == 400
+        # failing task (fake-mode model without weights) -> failed with an error, manager usable again
+        assert client.post("/api/models/RelayVSR_X2/convert", json={}).status_code == 200
+        failed = wait_task(client)
+        assert failed["status"] == "failed" and failed["error"]
+        assert client.get("/api/tasks").json()[0]["id"] == failed["id"]

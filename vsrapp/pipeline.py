@@ -180,8 +180,10 @@ class Pipeline:
                     name=f"gpu-worker-{gpu.index}", daemon=True,
                 )
                 proc.start()
+                log.info("started GPU worker for GPU %d (%s) pid %d", gpu.index, gpu.name, proc.pid)
                 procs.append(proc)
                 self._gpu_stats[gpu.index] = {"name": gpu.name, "units": 0, "busy_s": 0.0, "state": "loading"}
+            self._procs = procs
             self._wait_ready(procs)
             self._phase("upscaling")
             outcome = self._stream(r, len(procs))
@@ -214,14 +216,23 @@ class Pipeline:
             try:
                 message = self.result_q.get(timeout=0.5)
             except queue.Empty:
-                if any(not proc.is_alive() for proc in procs):
-                    raise RuntimeError("a GPU worker exited while loading the model")
-                continue
+                dead = [proc for proc in procs if not proc.is_alive()]
+                if dead:
+                    # the load_error message may still be in flight
+                    try:
+                        message = self.result_q.get(timeout=2)
+                    except queue.Empty:
+                        raise RuntimeError(
+                            f"{dead[0].name} exited with code {dead[0].exitcode} while loading the model"
+                            f"{_exit_hint(dead[0].exitcode)}") from None
+                else:
+                    continue
             if message["type"] == "ready":
                 ready.add(message["gpu"])
                 self._gpu_stats[message["gpu"]]["state"] = "ready"
                 self.report(self.state, self._progress_snapshot())
             elif message["type"] == "load_error":
+                log.error("GPU %s: model load failed: %s", message["gpu"], message["error"])
                 raise RuntimeError(f"GPU {message['gpu']}: model load failed: {message['error']}")
 
     def _stop_workers(self, procs):
@@ -236,8 +247,11 @@ class Pipeline:
         for proc in procs:
             proc.join(timeout=max(1, deadline - time.time()))
             if proc.is_alive():
+                log.warning("%s did not stop within 60 s; terminating", proc.name)
                 proc.terminate()
                 proc.join(5)
+            elif proc.exitcode not in (0, None):
+                log.warning("%s exited with code %s%s", proc.name, proc.exitcode, _exit_hint(proc.exitcode))
         for stats in self._gpu_stats.values():
             stats["state"] = "stopped"
 
@@ -324,8 +338,10 @@ class Pipeline:
                         if name:
                             self.state["segments"].append(name)
                 self.report(self.state, self._progress_snapshot(started, frames_at_start, chunk))
-                log.info("chunk %d: %d frames, regions %s", chunk.index, chunk.frames,
-                         [(rg.name, rg.in_w, rg.in_h, len(rg.tiles)) for rg in chunk.regions])
+                log.info("chunk %d: %d frames%s, regions %s, %d/%s frames written", chunk.index, chunk.frames,
+                         " (crossfade tail only)" if chunk.discard else "",
+                         [(rg.name, rg.in_w, rg.in_h, len(rg.tiles)) for rg in chunk.regions],
+                         self.state["frames_written"], r["src"].get("frames") or "?")
                 if self.pause_event.is_set():
                     stop_reading.set()
         except BaseException:
@@ -424,6 +440,10 @@ class Pipeline:
         result = {}
         for eye in ("left", "right"):
             result[eye] = boxes[eye] or (last_roi or {}).get(eye) or whole[eye]
+            if not boxes[eye]:
+                log.warning("ROI %s eye: no AR markers in this chunk; using %s", eye,
+                            "the previous chunk's box" if (last_roi or {}).get(eye) else "the whole eye")
+        log.debug("chunk ROI boxes: %s", result)
         return result, result
 
     def _scan_global_roi(self, r):
@@ -445,7 +465,10 @@ class Pipeline:
         boxes = acc.result()
         half = src["width"] // 2
         whole = {"left": [0, 0, half, src["height"]], "right": [half, 0, src["width"], src["height"]]}
-        return {eye: boxes[eye] or whole[eye] for eye in ("left", "right")}
+        result = {eye: boxes[eye] or whole[eye] for eye in ("left", "right")}
+        log.info("whole-video ROI: %s%s", result,
+                 "" if all(boxes.values()) else " (no markers found for some eye; using the whole eye)")
+        return result
 
     def _plan_chunk(self, r, index, start, count, path, boxes):
         s = self.s
@@ -495,6 +518,14 @@ class Pipeline:
             except queue.Empty:
                 if self.abort_flag.is_set() or self.error or self._finished:
                     return
+                dead = [proc for proc in getattr(self, "_procs", []) if proc.exitcode is not None]
+                if dead and not self._finished:
+                    proc = dead[0]
+                    self.error = (f"{proc.name} died with exit code {proc.exitcode}{_exit_hint(proc.exitcode)}; "
+                                  "see the container log (docker logs) for details")
+                    log.error(self.error)
+                    self.worker_abort.set()
+                    return
                 continue
             except (EOFError, OSError):
                 return
@@ -513,6 +544,7 @@ class Pipeline:
                         chunk.done.set()
             elif kind == "error":
                 self.error = f"GPU {message['gpu']} failed on unit {message['unit']}: {message['error']}"
+                log.error(self.error)
                 self.worker_abort.set()
                 return
             elif kind == "aborted":
@@ -607,7 +639,9 @@ class Pipeline:
         if not paths:
             raise RuntimeError("no video frames were produced")
         out_path = Path(self.state.get("output_path") or self._output_path(r))
+        log.info("muxing %d segment(s) + source audio into %s", len(paths), out_path)
         video_io.finalize(paths, self.s["input"], out_path, hvc1=self.s["codec"] == "hevc")
+        log.info("output written: %s (%.1f MiB)", out_path, out_path.stat().st_size / 2**20)
         self.state["output_path"] = str(out_path)
         shutil.rmtree(self.segment_dir, ignore_errors=True)
         self.report(self.state, self.progress)
@@ -618,3 +652,12 @@ class Pipeline:
         name = f"{stem}_{self.s['mode']}_{r['out_w']}x{r['out_h']}_{self.job_id[:8]}.mp4"
         config.OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         return config.OUTPUT_DIR / name
+
+
+def _exit_hint(code):
+    return {
+        -9: " (SIGKILL - most likely the host ran out of RAM; lower VSR_RAM_BUDGET_GB / chunk_len)",
+        -11: " (segmentation fault)",
+        -6: " (aborted)",
+        -7: " (bus error - /dev/shm too small? raise shm_size)",
+    }.get(code, "")

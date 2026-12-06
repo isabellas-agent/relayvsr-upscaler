@@ -7,6 +7,9 @@
 Wan 线性层可以存成 ComfyUI 原生 int8 convrot 格式：带 ``<module>.comfy_quant``
 的模块会被还原成 ``QuantizedTensor``，``F.linear`` 直接走 int8 内核；
 没有该标记的模块仍按普通浮点权重读取。
+
+relayvsr-upscaler: the INT8 kernels come from the standalone ``comfy-kitchen`` package
+(the library ComfyUI itself uses), so no ComfyUI install is needed.
 """
 # Portions of this file are derived from RelayVSR (https://github.com/kopperx/RelayVSR)
 # and LightX2V (https://github.com/ModelTC/LightX2V), both under the Apache License 2.0.
@@ -65,11 +68,11 @@ def _get(handle, key, device, dtype):
 
 
 def _quantized_weight(handle, key, device, dtype):
-    try:  # INT8 conv-rotation weights need ComfyUI's quantization kernels.
-        from comfy.quant_ops import QuantizedTensor, get_layout_class
+    try:  # INT8 conv-rotation weights need comfy-kitchen's quantization kernels.
+        from comfy_kitchen.tensor import QuantizedTensor, get_layout_class
     except ImportError as error:
         raise RuntimeError(
-            "INT8 conv-rotation bundles are not supported outside ComfyUI; use the BF16 weights"
+            "INT8 conv-rotation bundles need the comfy-kitchen package (pip install comfy-kitchen)"
         ) from error
     module = key[: -len(".weight")]
     conf = json.loads(handle.tensor(module + ".comfy_quant").numpy().tobytes())

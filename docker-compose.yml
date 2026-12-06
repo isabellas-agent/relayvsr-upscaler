@@ -15,6 +15,7 @@ services:
       VSR_RAM_BUDGET_GB: "20"   # host RAM for in-flight chunk buffers
       VSR_VRAM_MARGIN_GB: "3"   # VRAM kept free per GPU on top of the estimate
       VSR_SEGMENT_FRAMES: "600" # resume granularity (frames per output segment)
+      VSR_LOG_LEVEL: "INFO"     # DEBUG adds per-unit and ROI details to `docker logs relayvsr`
     deploy:
       resources:
         reservations:
