@@ -83,7 +83,7 @@ def main(argv=None):
 
 
 def _upscale(args):
-    from . import config, settings
+    from . import config, settings, video_io
     from .pipeline import Pipeline
 
     config.ensure_dirs()
@@ -98,6 +98,7 @@ def _upscale(args):
         key, value = item.split("=", 1)
         raw[key] = json.loads(value)
     job_settings = settings.normalize(raw)
+    settings.check_input(job_settings, video_io.probe(job_settings["input"]))
     state = {}
 
     def report(state, progress):

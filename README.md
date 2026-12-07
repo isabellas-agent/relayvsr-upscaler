@@ -27,6 +27,7 @@ ComfyUI removed (`vsrapp/model/`).
 - **Input modes**:
   - `2d`: the whole frame, with optional overlapping tiles.
   - `sbs`: a VR SBS video is split into the left and right eye. Nothing is blended across the center seam. Each eye can be tiled with overlap.
+  - Both VR modes require full side-by-side input (width = 2 × height, 1 % tolerance). Anything else (2D, half-SBS 32:9, top-bottom) is refused when the job is queued, and the form warns as soon as the file is chosen. Advanced → *Accept any aspect ratio* overrides this.
   - `ar_roi`: for AR SBS videos, only the passthrough ROI of each eye goes through the model, and the rest is a Lanczos resize of the original frame. The ROI is detected **per chunk** with the control-mask method from vr2ar-converter-v3 (or once per video). The upscaled ROI is pasted back sharp, with no feathering.
 - **Input downscale ×N**, available in every mode, before the model runs.
 - **Output presets**:
@@ -114,7 +115,7 @@ If even 160² px tiles do not fit, the job fails with a hint (weight offload on,
 ### Output size vs. codec level
 
 HEVC/H.264 levels cap the picture size (level 6.1: 35.6 MP, e.g. 8192×4096). If the planned output is larger (for
-example 8192 wide from a 16:9 SBS source = 8192×4608), it is scaled down to the largest size with the same aspect
+example 7680 wide from a square source = 7680×7680), it is scaled down to the largest size with the same aspect
 ratio that the level allows, and the job shows a note. The job form shows the same warning before you queue the job.
 Before any GPU work, the encoder is opened once with the job's real settings. A bad combination then fails in
 seconds with the encoder's message, and in `auto` mode a failing NVENC falls back to the CPU encoder.

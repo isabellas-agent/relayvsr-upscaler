@@ -23,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from . import bundles, config, gpus as gpu_inventory, layout, roi, video_io, vram, worker
+from . import bundles, config, gpus as gpu_inventory, layout, roi, settings as job_settings, video_io, vram, worker
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ class Pipeline:
     def _resolve(self):
         s = self.s
         src = video_io.probe(s["input"])
+        job_settings.check_input(s, src)
         if not config.FAKE_ENGINE:
             self._phase("downloading model")
             bundles.ensure(s["model"])

@@ -72,7 +72,35 @@ DEFAULTS = {
     "roi_border": [5, 5, 5, 5],
     "roi_analysis_downscale": 0,
     "roi_step": 1,
+    # VR modes expect full side-by-side (width = 2 x height); set to accept any aspect ratio
+    "allow_any_aspect": False,
 }
+
+SBS_TOLERANCE = 0.01  # 1 % (rounding, odd crop sizes)
+
+
+def check_input(settings, src):
+    """Reject inputs that do not look like the selected format (raises ValueError).
+
+    VR SBS / AR ROI split the frame in the middle into two eyes, so the source must be full
+    side-by-side: width = 2 x height.  Anything else (2D, half-SBS, top-bottom) would be cut wrongly."""
+    if settings["mode"] not in ("sbs", "ar_roi") or settings.get("allow_any_aspect"):
+        return
+    width, height = int(src["width"]), int(src["height"])
+    if not width or not height or abs(width - 2 * height) > SBS_TOLERANCE * 2 * height:
+        label = "VR SBS" if settings["mode"] == "sbs" else "AR ROI (SBS)"
+        hint = ""
+        if width and height:
+            ratio = width / height
+            if abs(ratio - 32 / 9) < 0.05:
+                hint = " It looks like half side-by-side (32:9); only full SBS (2:1) is supported."
+            elif abs(ratio - 1) < 0.02:
+                hint = " It is square - probably top-bottom (over/under) or a single eye, not side-by-side."
+            elif ratio < 1.95:
+                hint = " It looks like a normal (2D) video - choose mode 2D."
+        raise ValueError(
+            f"{label} needs a full side-by-side video (width = 2 x height), but the input is {width}x{height} "
+            f"(2 x height = {2 * height}).{hint} To process it anyway, tick 'Accept any aspect ratio' (Advanced).")
 
 
 def normalize(raw):
@@ -127,6 +155,7 @@ def normalize(raw):
     s["roi_step"] = max(1, int(s["roi_step"]))
     s["roi_analysis_downscale"] = max(0, int(s["roi_analysis_downscale"]))
     s["roi_per_chunk"] = bool(s["roi_per_chunk"])
+    s["allow_any_aspect"] = bool(s["allow_any_aspect"])
     return s
 
 

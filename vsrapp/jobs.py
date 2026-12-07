@@ -15,7 +15,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from . import config, logs, settings as job_settings
+from . import config, logs, settings as job_settings, video_io
 from .pipeline import Pipeline
 
 log = logging.getLogger(__name__)
@@ -136,6 +136,7 @@ class JobRunner:
     # ------------------------------------------------------------- control
     def enqueue(self, raw_settings):
         settings = job_settings.normalize(raw_settings)
+        job_settings.check_input(settings, video_io.probe(settings["input"]))
         job = self.store.create(settings)
         log.info("job %s queued: %s, mode %s, model %s, GPUs %s", job["id"], settings["input"], settings["mode"],
                  settings["model"], settings["gpus"])

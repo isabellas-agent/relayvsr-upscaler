@@ -302,11 +302,12 @@ function updateSizeInfo() {
   const mw = Math.round(probeInfo.width / eyes / d), mh = Math.round(probeInfo.height / d);
   const modelOut = `${mw * scale}×${mh * scale}`;
   const fit = fitLevel($("#codec").value, $("#level").value, ow, oh);
-  $("#size-info").textContent = `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
+  const vrMismatch = mode !== "2d" && !form.allow_any_aspect.checked && Math.abs(probeInfo.width - 2 * probeInfo.height) > 0.02 * probeInfo.height;
+  $("#size-info").textContent = (vrMismatch ? `⚠ ${probeInfo.width}×${probeInfo.height} is not full side-by-side (width ≠ 2 × height = ${2 * probeInfo.height}): VR modes will refuse it. ` : "") + `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
     (fit ? ` ⚠ too large for level ${$("#level").value}: will be scaled to ${fit[0]}×${fit[1]}` : "") +
     (fit ? "" : ow > 8192 && $("#codec").value === "hevc" ? " ⚠ wider than 8192: not playable on Quest / NVENC" : "");
 }
-["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec", "level"].includes(e.target.name)) updateSizeInfo(); }));
+["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec", "level", "allow_any_aspect", "mode"].includes(e.target.name)) updateSizeInfo(); }));
 
 $("#roi-preview-btn").addEventListener("click", async () => {
   const name = $("#input-select").value;
@@ -323,6 +324,7 @@ form.addEventListener("submit", async (ev) => {
   for (const [k, v] of fd.entries()) if (k !== "gpus") body[k] = v;
   body.gpus = fd.getAll("gpus").map(Number);
   body.roi_per_chunk = form.roi_per_chunk.checked;
+  body.allow_any_aspect = form.allow_any_aspect.checked;
   for (const k of ["input_downscale", "output_width", "crf", "maxrate_mbps", "chunk_len", "chunk_overlap", "grid_cols", "grid_rows", "spatial_overlap", "seed", "roi_step"]) body[k] = Number(body[k]);
   if (!body.gpus.length) { $("#form-msg").textContent = "Select at least one GPU."; return; }
   try {

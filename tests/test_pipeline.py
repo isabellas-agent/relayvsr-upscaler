@@ -186,3 +186,25 @@ def test_oom_recovery_splits_tiles(app, monkeypatch):
 
     limits = vram.tile_limits("RelayVSR_X4")
     assert limits and min(v["pixels"] for v in limits.values()) <= 71680
+
+
+def test_vr_modes_require_full_sbs(app):
+    from vsrapp import jobs, settings as job_settings
+
+    src = app / "wide.mp4"
+    make_video.make(src, width=320, height=180, frames=4, audio=False)
+    store = jobs.JobStore()
+    runner = jobs.JobRunner(store)  # not started: only enqueue validation
+    for mode in ("sbs", "ar_roi"):
+        with pytest.raises(ValueError, match="width = 2 x height"):
+            runner.enqueue({"input": str(src), "gpus": [0], "mode": mode, **lossless()})
+    assert runner.enqueue({"input": str(src), "gpus": [0], "mode": "2d", **lossless()})
+    assert runner.enqueue({"input": str(src), "gpus": [0], "mode": "sbs", "allow_any_aspect": True, **lossless()})
+    check = job_settings.check_input
+    sbs = job_settings.normalize({"input": "x", "gpus": [0], "mode": "sbs"})
+    check(sbs, {"width": 5760, "height": 2880})
+    check(sbs, {"width": 4098, "height": 2048})  # within 1 %
+    with pytest.raises(ValueError, match="half side-by-side"):
+        check(sbs, {"width": 3840, "height": 1080})
+    with pytest.raises(ValueError, match="top-bottom"):
+        check(sbs, {"width": 1920, "height": 1920})

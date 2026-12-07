@@ -287,7 +287,7 @@ def _process(engine, device, task, check):
     def inputs():
         for index in range(n):
             check()
-            pixels = torch.from_numpy(np.ascontiguousarray(frames[index, y0:y1, x0:x1]))
+            pixels = torch.from_numpy(np.array(frames[index, y0:y1, x0:x1]))  # writable copy
             pixels = pixels.to(device, non_blocking=True).permute(2, 0, 1)
             if (in_h, in_w) != region_size:
                 # area filter = exact box average for downscaling by any factor
