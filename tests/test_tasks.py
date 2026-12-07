@@ -1,5 +1,6 @@
 """INT8 conversion/loading, benchmark + calibration API (fake engine, CPU only)."""
 
+import os
 import importlib
 import json
 import sys
@@ -124,6 +125,31 @@ def test_bench_calibration_and_convert_api(env):
         calib = {m["model"]: m for m in client.get("/api/calibration").json()["models"]}["RelayVSR_X4"]
         assert calib["calibrated"] and calib["calibration"]["gpu"] == "Fake RTX 3090"
         assert len(calib["calibration"]["points"]) == 3
+
+        # sizes that run out of VRAM are bisected; the largest that runs becomes a hard limit
+        os.environ["VSR_FAKE_OOM_PIXELS"] = str(150 * 150)
+        try:
+            client.post("/api/bench", json={"gpu": 1, "model": "RelayVSR_X4", "sizes": [64, 128, 256], "frames": 2})
+            done = wait_task(client)
+        finally:
+            del os.environ["VSR_FAKE_OOM_PIXELS"]
+        assert done["status"] == "done", done
+        sizes = [(p["size"], bool(p.get("oom")), bool(p.get("auto"))) for p in done["points"]]
+        assert sizes[:3] == [(64, False, False), (128, False, False), (256, True, False)]
+        assert any(auto for _, _, auto in sizes)
+        assert done["result"]["largest_ok"] >= 128 and done["result"]["smallest_oom"] > done["result"]["largest_ok"]
+        largest = done["result"]["largest_ok"]
+        assert done["result"]["max_tile_pixels"] <= largest * largest
+        calib = {m["model"]: m for m in client.get("/api/calibration").json()["models"]}["RelayVSR_X4"]
+        assert [v["pixels"] for v in calib["limits"].values()] == [largest * largest]
+        rtx = [g for g in calib["gpus"] if g["index"] == 1][0]
+        assert rtx["max_tile_pixels"] <= largest * largest
+        # logs: task log file, app log, downloads
+        log_text = client.get(f"/api/tasks/{done['id']}/log").text
+        assert "out of memory" in log_text and "bench-task" in log_text
+        assert "attachment" in client.get(f"/api/tasks/{done['id']}/log?download=true").headers["content-disposition"]
+        assert "benchmark on GPU 1" in client.get("/api/logs?tail=0").text
+        assert client.get("/api/logs?tail=3").text.count("\n") <= 3
 
         # manual edit and reset
         assert client.put("/api/calibration/RelayVSR_X4", json={"gib_per_megapixel": 30, "fixed_gib": 2}).status_code == 200

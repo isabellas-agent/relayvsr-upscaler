@@ -39,7 +39,8 @@ ComfyUI removed (`vsrapp/model/`).
   - The file manager shows disk usage and supports single and bulk delete. Files used by jobs are locked. Nothing is deleted automatically.
 - **Benchmark & models tab**: GPU benchmark (peak VRAM and fps per tile size), VRAM calibration (view, edit, reset), model download and INT8 conversion.
 - **INT8 weights** (optional): BF16 bundles can be converted to INT8 conv-rotation weights, which roughly halves the Wan weights (9.4 → ~5 GB).
-- **Logging to stdout** from every process (server, GPU workers, benchmark/conversion tasks), so `docker logs relayvsr` shows the whole story.
+- **Logging to stdout** from every process (server, GPU workers, benchmark/conversion tasks), so `docker logs relayvsr` shows the whole story. The same log is in the web UI (Logs tab, per-job and per-task logs) with copy and download buttons.
+- **Automatic out-of-VRAM recovery:** tiles are split and later chunks planned smaller; the benchmark finds the largest tile that runs by bisection.
 
 ## Run
 
@@ -94,7 +95,29 @@ queued jobs wait until it finishes. The same benchmark is available on the comma
 docker exec -it relayvsr python -m vsrapp bench --gpu 1 --model RelayVSR_X4 [--sizes 256 512 768] [--no-save]
 ```
 
-If a job still runs out of memory, set the grid manually (Advanced → grid cols/rows) or raise the input downscale.
+### Out of VRAM is handled automatically
+
+- **Benchmark:** a size that runs out of VRAM does not end the run. Sizes between the largest one that worked and
+  the smallest one that failed are bisected (up to 4 extra runs) to find the real maximum. If even the first size
+  fails, smaller ones are tried (×0.7 down to 128 px). If only one size worked, a smaller one is added so a line can
+  be fitted. The largest size that ran is saved as a **hard tile limit** for GPUs of that size (e.g. `64GB:resident`).
+  Auto tiling never plans tiles above that limit, even when the fitted line would allow more.
+- **Jobs:** when a GPU worker runs out of VRAM on a tile, it frees the memory and redoes that tile as a grid of
+  smaller overlapping sub-tiles (70 % of the failed area, repeated down to 160² px). The sub-tiles are blended with the
+  same ramps as normal tiles. The pipeline then plans all later chunks with the smaller tiles and stores the limit for
+  later jobs. The job page shows a note and the number of recoveries. A worker that runs out of VRAM while loading
+  the weights retries with weight offload. The number of frames per chunk does not change VRAM for Relay-VSR
+  (fixed-size KV caches), so tile size is what gets reduced.
+
+If even 160² px tiles do not fit, the job fails with a hint (weight offload on, INT8 model, or a larger input downscale).
+
+### Output size vs. codec level
+
+HEVC/H.264 levels cap the picture size (level 6.1: 35.6 MP, e.g. 8192×4096). If the planned output is larger (for
+example 8192 wide from a 16:9 SBS source = 8192×4608), it is scaled down to the largest size with the same aspect
+ratio that the level allows, and the job shows a note. The job form shows the same warning before you queue the job.
+Before any GPU work, the encoder is opened once with the job's real settings. A bad combination then fails in
+seconds with the encoder's message, and in `auto` mode a failing NVENC falls back to the CPU encoder.
 
 ## INT8 weights
 
@@ -118,7 +141,17 @@ Everything goes to the container's stdout: `docker logs -f relayvsr`. Each line 
 lifecycle, resolved job settings, worker load times and VRAM, per-unit timings, encoder settings and segments, ROI
 fallbacks, muxing, and full tracebacks for every failure, including the exit code of a GPU worker that dies
 (`-9` usually means the host ran out of RAM). Segfaults inside CUDA kernels print a Python stack trace through
-`faulthandler`. Each job's own log is also in `/data/jobs/<id>/job.log` and behind the job's **Log** button.
+`faulthandler`.
+
+The same lines are written to files, which the web UI can show, copy and download:
+
+| File | In the web UI |
+| --- | --- |
+| `/data/logs/relayvsr.log` (all processes; moved to `.1` at 50 MB on start) | **Logs** tab: live tail, **Copy all**, **Download full log** |
+| `/data/jobs/<id>/job.log` (the job, including its GPU workers) | job row **Log**, error details **Copy error / Copy job log / Download job log**, running job **Show log** |
+| `/data/logs/tasks/<id>.log` (one benchmark / conversion) | task card → log → **Copy full log / Download full log** |
+
+Endpoints: `GET /api/logs?tail=500`, `/api/jobs/<id>/log?tail=0`, `/api/tasks/<id>/log` (add `&download=true` for a file).
 
 ## CLI
 

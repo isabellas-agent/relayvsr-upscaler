@@ -14,6 +14,7 @@
     <button data-tab="new">New job</button>
     <button data-tab="files">Files</button>
     <button data-tab="bench">Benchmark &amp; models</button>
+    <button data-tab="logs">Logs</button>
   </nav>
   <span id="conn" class="badge">connecting…</span>
 </header>
@@ -147,7 +148,9 @@
       <h2>GPU benchmark / VRAM calibration</h2>
       <p class="hint">Runs the model on random square tiles of increasing size on one GPU and measures peak VRAM and speed.
         The fitted line (VRAM per megapixel of model input + fixed part) becomes the model's calibration, which sizes the spatial tiles of every job.
-        Only one GPU task runs at a time and never while a job runs (pause the job first); queued jobs wait for it.</p>
+        Only one GPU task runs at a time and never while a job runs (pause the job first); queued jobs wait for it.
+        Sizes that run out of VRAM are handled automatically: the benchmark bisects down to the largest size that runs and stores it as a hard tile limit for this GPU size
+        (smaller sizes are added when needed). Jobs also recover from out-of-VRAM on their own by splitting the tile and planning smaller tiles from then on.</p>
       <div class="row">
         <label>GPU <select name="gpu" id="bench-gpu"></select></label>
         <label>Model <select name="model" id="bench-model"></select></label>
@@ -188,6 +191,23 @@
     <div class="card">
       <h2>Task history</h2>
       <table id="task-history"><thead><tr><th>Started</th><th>Task</th><th>Status</th><th>Result</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================================================= Logs -->
+  <section id="tab-logs" class="tab">
+    <div class="card">
+      <h2>Application log</h2>
+      <p class="hint">Every process (server, GPU workers, benchmark/conversion tasks) – the same lines as <code>docker logs</code>. Per-job logs are on each job.</p>
+      <div class="row">
+        <label>Lines <select id="log-lines"><option>200</option><option selected>500</option><option>2000</option><option value="0">all</option></select></label>
+        <label class="check"><input type="checkbox" id="log-follow" checked> auto refresh</label>
+        <button type="button" id="log-refresh">Refresh</button>
+        <button type="button" id="log-copy">Copy all</button>
+        <a class="button" href="api/logs?download=true">Download full log</a>
+        <span id="log-msg" class="hint"></span>
+      </div>
+      <pre id="app-log" class="log-view"></pre>
     </div>
   </section>
 </main>

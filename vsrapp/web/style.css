@@ -44,14 +44,27 @@ input[type=number] { width: 8rem; }
 .file-btn input { display: none; }
 .gpu-list { display: flex; flex-direction: column; gap: .3rem; margin: .4rem 0; }
 details summary { cursor: pointer; color: var(--muted); margin: .4rem 0; }
-pre { background: #0c0f12; padding: .6rem; border-radius: 6px; max-height: 320px; overflow: auto; font-size: .78rem; white-space: pre-wrap; }
+pre { background: #0c0f12; padding: .6rem; border-radius: 6px; max-height: 320px; overflow: auto; font-size: .78rem; white-space: pre-wrap; overflow-wrap: anywhere; margin: .4rem 0; }
 .current-grid { display: grid; grid-template-columns: 1fr minmax(280px, 45%); gap: 1.2rem; }
 .current-grid img { width: 100%; border-radius: 6px; background: #000; }
 .current-grid ul { margin: .4rem 0; padding-left: 1.2rem; color: var(--muted); font-size: .85rem; }
 #roi-preview { max-width: 100%; margin-top: .6rem; border-radius: 6px; }
-.actions { margin-top: 1rem; }
+.row.actions { margin-top: 1rem; }
 .bad { color: var(--bad); }
 .status.st-done { color: var(--ok); } .status.st-failed, .status.st-cancelled { color: var(--bad); } .status.st-running { color: var(--accent); }
 button:disabled { opacity: .5; cursor: not-allowed; }
 code { background: #0c0f12; padding: 0 .3rem; border-radius: 4px; }
 @media (max-width: 900px) { .current-grid { grid-template-columns: 1fr; } }
+.card { overflow-x: auto; }
+#jobs-table { table-layout: fixed; }
+#jobs-table th:nth-child(1) { width: 26%; } #jobs-table th:nth-child(2) { width: 15%; } #jobs-table th:nth-child(3) { width: 14%; }
+#jobs-table th:nth-child(4) { width: 15%; } #jobs-table th:nth-child(5) { width: 10%; } #jobs-table th:nth-child(6) { width: 20%; }
+#jobs-table td.actions { white-space: normal; }
+#jobs-table td.actions > * { margin: 0 .2rem .3rem 0; }
+#jobs-table td { overflow-wrap: anywhere; }
+tr.detail td { border-top: none; padding-top: 0; }
+tr.detail pre { max-height: 260px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; margin: .3rem 0; }
+.toolbar button, .toolbar .button { padding: .2rem .6rem; font-size: .8rem; }
+pre.log-view { max-height: 70vh; min-height: 200px; }
+.notes { color: var(--warn); font-size: .85rem; margin: .3rem 0; padding-left: 1.2rem; }

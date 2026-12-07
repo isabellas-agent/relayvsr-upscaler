@@ -3,6 +3,11 @@
 ``docker logs relayvsr`` shows everything; each line names the process so GPU-worker output
 can be told apart.  Level: ``VSR_LOG_LEVEL`` (DEBUG, INFO, WARNING; default INFO).
 
+The same lines also go to files so the web UI can show, copy and download them:
+* ``/data/logs/relayvsr.log`` - every process (rotated to ``.1`` at 50 MB when the server starts)
+* ``/data/jobs/<id>/job.log`` - one job, including its GPU workers
+* ``/data/logs/tasks/<id>.log`` - one benchmark / conversion task
+
 Also installed here:
 * ``faulthandler`` - a segfault/abort in a CUDA kernel still prints a Python stack trace
 * hooks for uncaught exceptions in the main thread and in background threads
@@ -15,7 +20,74 @@ import sys
 import threading
 
 FORMAT = "%(asctime)s %(levelname)-7s [%(processName)s] %(name)s: %(message)s"
+ROTATE_BYTES = 50 * 1024**2
 _configured = False
+
+
+def log_dir():
+    from . import config
+
+    return config.DATA_DIR / "logs"
+
+
+def main_log_path():
+    return log_dir() / "relayvsr.log"
+
+
+def task_log_path(task_id):
+    return log_dir() / "tasks" / f"{task_id}.log"
+
+
+class _NoAccessLog(logging.Filter):
+    def filter(self, record):
+        return not record.name.startswith("uvicorn.access")
+
+
+def add_file(path, level_override=None):
+    """Also write this process's log records to ``path`` (append).  Returns the handler or None."""
+    try:
+        from pathlib import Path
+
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = logging.FileHandler(path, encoding="utf-8")
+    except OSError as error:
+        logging.getLogger("vsrapp").warning("cannot write log file %s: %s", path, error)
+        return None
+    handler.setFormatter(logging.Formatter(FORMAT))
+    handler.setLevel(level_override or level())
+    handler.addFilter(_NoAccessLog())
+    logging.getLogger().addHandler(handler)
+    return handler
+
+
+def remove_file(handler):
+    if handler is not None:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+
+_main_handler = None
+
+
+def _attach_main_file(process_name):
+    """The all-processes log file; re-attached if the data dir changed (tests)."""
+    global _main_handler
+    path = main_log_path()
+    if _main_handler is not None and getattr(_main_handler, "baseFilename", None) == str(path.absolute()):
+        return
+    remove_file(_main_handler)
+    if process_name == "server":
+        _rotate(path)
+    _main_handler = add_file(path)
+
+
+def _rotate(path):
+    try:
+        if path.stat().st_size > ROTATE_BYTES:
+            path.replace(path.with_name(path.name + ".1"))
+    except OSError:
+        pass
 
 
 def level():
@@ -30,6 +102,7 @@ def setup(process_name=None):
         import multiprocessing
 
         multiprocessing.current_process().name = process_name
+    _attach_main_file(process_name)
     if _configured:
         return
     _configured = True
@@ -38,6 +111,7 @@ def setup(process_name=None):
     root = logging.getLogger()
     root.addHandler(handler)
     root.setLevel(level())
+
     # third-party chatter
     for noisy in ("httpx", "httpcore", "urllib3", "filelock", "huggingface_hub.file_download", "PIL"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

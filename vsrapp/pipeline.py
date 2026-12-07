@@ -110,11 +110,31 @@ class Pipeline:
         spec = bundles.spec_for(s["model"])
         selected = gpu_inventory.by_index(s["gpus"])
         out_w, out_h = layout.output_size(src["width"], src["height"], s["output_width"], s["input_downscale"], spec.scale)
+        notes = []
+        fit_w, fit_h = video_io.fit_level(s["codec"], s["level"], out_w, out_h)
+        if (fit_w, fit_h) != (out_w, out_h):
+            note = (f"output {out_w}x{out_h} exceeds {s['codec'].upper()} level {s['level']}; "
+                    f"scaled to {fit_w}x{fit_h} (same aspect ratio)")
+            log.warning(note)
+            notes.append(note)
+            out_w, out_h = fit_w, fit_h
         max_tile = vram.max_tile_pixels(spec, selected, s["offload"])
         chunk_len = resolve_chunk_len(s, src, out_w, out_h, len(selected))
         overlap = min(s["chunk_overlap"], chunk_len - 1)
         all_gpus = gpu_inventory.list_gpus()
         encoder_gpu, encoder_label = choose_encoder(s, all_gpus, out_w)
+        self._phase("checking encoder")
+        codec, options = video_io.encoder_options(s, encoder_gpu)
+        try:
+            video_io.check_encoder(codec, options, out_w, out_h, src["fps_fraction"])
+        except ValueError:
+            if s["encoder"] != "auto" or encoder_gpu is None:
+                raise
+            note = f"{encoder_label} failed the encoder check; using the CPU encoder instead (see log)"
+            log.warning(note)
+            notes.append(note)
+            encoder_gpu, encoder_label = None, ("libx265" if s["codec"] == "hevc" else "libx264") + " (CPU)"
+            video_io.check_encoder(*video_io.encoder_options(s, None), out_w, out_h, src["fps_fraction"])
         resolved = {
             "src": src,
             "out_w": out_w,
@@ -127,6 +147,7 @@ class Pipeline:
             "encoder_gpu": encoder_gpu,
             "encoder": encoder_label,
             "offload": {g.index: vram.offload_for(g.memory_total_mb, s["offload"]) for g in selected},
+            "notes": notes,
         }
         if src["fps"] > 60.5 and s["preset"].startswith("quest3"):
             log.warning("Source is %.2f fps; the Quest 3 decodes 8K up to 60 fps", src["fps"])
@@ -141,6 +162,11 @@ class Pipeline:
         """Returns 'done', 'paused' or 'aborted'; raises on failure."""
         self.scratch.mkdir(parents=True, exist_ok=True)
         self.segment_dir.mkdir(parents=True, exist_ok=True)
+        if "resolved" in self.state and not self.state.get("segments") and not self.state.get("frames_written"):
+            # nothing committed yet (e.g. retry after an early failure): plan again with current code/calibration
+            log.info("job %s: no output committed yet; planning from scratch", self.job_id)
+            for key in ("resolved", "next_chunk", "segments", "frames_written", "last_roi"):
+                self.state.pop(key, None)
         if "resolved" not in self.state:
             self._phase("preparing")
             self.state["resolved"], selected = self._resolve()
@@ -176,7 +202,8 @@ class Pipeline:
                 proc = ctx.Process(
                     target=worker.run,
                     args=(gpu.uuid, gpu.index, self.s["model"], r["offload"].get(gpu.index, r["offload"].get(str(gpu.index), True)),
-                          self.task_q, self.result_q, self.worker_abort, config.FAKE_ENGINE),
+                          self.task_q, self.result_q, self.worker_abort, config.FAKE_ENGINE,
+                          str(self.job_dir / "job.log")),
                     name=f"gpu-worker-{gpu.index}", daemon=True,
                 )
                 proc.start()
@@ -503,6 +530,8 @@ class Pipeline:
                     "out_size": [tile.out_w, tile.out_h],
                     "output": str(out_path),
                     "seed": self.s["seed"],
+                    "overlap": self.s["spatial_overlap"],
+                    "stride": r["wan_stride"],
                 })
         chunk.remaining = len(units)
         with self._lock:
@@ -547,8 +576,34 @@ class Pipeline:
                 log.error(self.error)
                 self.worker_abort.set()
                 return
+            elif kind == "oom":
+                self._on_oom(message)
             elif kind == "aborted":
                 continue
+
+    def _on_oom(self, message):
+        """A worker ran out of VRAM and is redoing the unit with smaller sub-tiles.
+
+        Plan the following chunks with tiles that fit, and remember the limit for later jobs."""
+        r = self.state["resolved"]
+        limit = int(message["limit"])
+        with self._lock:
+            previous = r["max_tile_pixels"]
+            r["max_tile_pixels"] = min(previous, limit)
+            self.progress["oom_retries"] = self.progress.get("oom_retries", 0) + 1
+            notes = r.setdefault("notes", [])
+            note = (f"GPU {message['gpu']} ran out of VRAM on a {message['pixels']} px tile; tiles reduced to "
+                    f"<= {r['max_tile_pixels']} px (~{int(r['max_tile_pixels'] ** 0.5)}² px) automatically")
+            if len(notes) < 20:
+                notes.append(note)
+        log.warning("%s (was %d px)", note, previous)
+        try:
+            gpu = next((g for g in gpu_inventory.by_index([int(message["gpu"])])), None)
+            if gpu is not None:
+                offload = r["offload"].get(gpu.index, r["offload"].get(str(gpu.index), False))
+                vram.record_limit(self.s["model"], gpu.memory_total_mb, offload, limit, source="job OOM")
+        except Exception:
+            log.warning("could not store the VRAM limit", exc_info=True)
 
     def _assemble(self, chunk, r, overlap, pending, writer):
         """Compose, crossfade and emit one chunk's frames; returns the new pending tail."""

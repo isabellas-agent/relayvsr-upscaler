@@ -80,9 +80,38 @@ def set_calibration(bundle, bytes_per_pixel, fixed_bytes):
     save_calibration(bundle, bytes_per_pixel, fixed_bytes, meta={"manual": True})
 
 
+def _limit_key(memory_total_mb, offload):
+    return f"{int(round(memory_total_mb / 1024))}GB:{'offload' if offload else 'resident'}"
+
+
+def tile_limits(bundle):
+    """{gpu key: {"pixels", "source", "at"}} - largest tile area known to work, per GPU size."""
+    return load_calibration().get("_limits", {}).get(bundle, {})
+
+
+def record_limit(bundle, memory_total_mb, offload, pixels, source):
+    """Cap the tile area for this bundle on GPUs of this size (after an OOM or a benchmark).
+
+    Only ever lowers an existing cap unless ``source`` is a benchmark (which measured it)."""
+    import time
+
+    data = load_calibration()
+    limits = data.setdefault("_limits", {}).setdefault(bundle, {})
+    key = _limit_key(memory_total_mb, offload)
+    current = limits.get(key)
+    if current and source != "benchmark" and current["pixels"] <= pixels:
+        return
+    limits[key] = {"pixels": int(pixels), "source": source, "at": time.time()}
+    _write(data)
+    log.warning("tile limit for %s on %s GPUs: %d px (~%d² px), from %s", bundle, key, pixels, int(pixels**0.5),
+                source)
+
+
 def delete_calibration(bundle):
     data = load_calibration()
-    if data.pop(bundle, None) is None:
+    removed = data.pop(bundle, None)
+    limits = data.get("_limits", {}).pop(bundle, None)
+    if removed is None and limits is None:
         raise KeyError(bundle)
     _write(data)
     log.info("VRAM calibration for %s removed; using the analytic estimate", bundle)
@@ -100,17 +129,24 @@ def max_tile_pixels(spec, gpus, offload_setting="auto", margin_gb=None, cost=Non
     """Largest tile (model-input pixels) that fits on the smallest selected GPU."""
     margin = (config.VRAM_MARGIN_GB if margin_gb is None else margin_gb) * GIB
     per_pixel, fixed = cost or cost_model(spec)
-    budgets = []
+    budgets, caps = [], []
+    limits = tile_limits(spec.name)
     for gpu in gpus:
         total = gpu.memory_total_mb * 1024**2
         offload = offload_for(gpu.memory_total_mb, offload_setting)
         budgets.append(total - margin - fixed - resident_bytes(spec, offload))
+        cap = limits.get(_limit_key(gpu.memory_total_mb, offload))
+        if cap:
+            caps.append(int(cap["pixels"]))
     budget = min(budgets)
     if budget <= 0:
         raise ValueError("Selected GPU(s) do not have enough VRAM for the model weights")
-    pixels = int(budget / per_pixel)
-    # keep tiles at least 256x256 so the model's local windows have context
-    return max(pixels, 256 * 256)
+    # keep tiles at least 256x256 so the model's local windows have context ...
+    pixels = max(int(budget / per_pixel), 256 * 256)
+    if caps:
+        # ... unless measured: the largest tile that really ran / the limit after an OOM
+        pixels = min(pixels, min(caps))
+    return pixels
 
 
 def report(spec, gpu_list, offload_setting="auto"):
@@ -130,6 +166,7 @@ def report(spec, gpu_list, offload_setting="auto"):
     return {
         "model": spec.name,
         "calibrated": calibration is not None,
+        "limits": tile_limits(spec.name),
         "calibration": calibration,
         "bytes_per_pixel": per_pixel,
         "fixed_bytes": fixed,

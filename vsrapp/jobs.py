@@ -15,7 +15,7 @@ import traceback
 import uuid
 from pathlib import Path
 
-from . import config, settings as job_settings
+from . import config, logs, settings as job_settings
 from .pipeline import Pipeline
 
 log = logging.getLogger(__name__)
@@ -240,7 +240,6 @@ class JobRunner:
         self._abort.clear()
         self.store.update(job_id, status="running", error=None)
         log_handler = _job_log_handler(job_id)
-        logging.getLogger().addHandler(log_handler)
 
         def report(state, progress):
             self.store.update(job_id, state=state, progress=progress)
@@ -269,18 +268,13 @@ class JobRunner:
             else:
                 self.store.update(job_id, status="failed", error=f"{error}\n{traceback.format_exc(limit=5)}")
         finally:
-            logging.getLogger().removeHandler(log_handler)
-            log_handler.close()
+            logs.remove_file(log_handler)
             self.current = None
 
 
 def _job_log_handler(job_id):
-    job_dir = config.JOBS_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    handler = logging.FileHandler(job_dir / "job.log")
-    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
-    handler.setLevel(logging.INFO)
-    return handler
+    """All log records of the server process while the job runs (its GPU workers add their own)."""
+    return logs.add_file(config.JOBS_DIR / job_id / "job.log")
 
 
 def _cleanup_job_files(job_id):

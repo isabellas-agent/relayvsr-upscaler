@@ -17,6 +17,34 @@ async function api(path, opts = {}) {
   return type.includes("json") ? res.json() : res.text();
 }
 
+// Clipboard: navigator.clipboard needs https/localhost; fall back to a hidden textarea.
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; }
+  } catch { /* fall back */ }
+  const ta = document.createElement("textarea");
+  ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+  document.body.appendChild(ta); ta.select();
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch { ok = false; }
+  ta.remove();
+  return ok;
+}
+function flash(btn, text) {
+  const old = btn.dataset.label || btn.textContent;
+  btn.dataset.label = old; btn.textContent = text;
+  setTimeout(() => { btn.textContent = old; }, 1500);
+}
+// Buttons with data-copy-url copy the text behind that URL; data-copy-text copies an element's text.
+document.addEventListener("click", async (ev) => {
+  const btn = ev.target.closest("button[data-copy-url], button[data-copy-el]");
+  if (!btn) return;
+  try {
+    const text = btn.dataset.copyUrl ? await api(btn.dataset.copyUrl) : ($(btn.dataset.copyEl)?.textContent || "");
+    flash(btn, (await copyText(text)) ? "Copied" : "Copy failed");
+  } catch (err) { flash(btn, "Copy failed"); console.error(err); }
+});
+
 let system = null;
 let jobs = [];
 let currentId = null;
@@ -29,6 +57,7 @@ $$("nav button").forEach((btn) => btn.addEventListener("click", () => {
   if (btn.dataset.tab === "files") loadFiles();
   if (btn.dataset.tab === "new") loadSystem();
   if (btn.dataset.tab === "bench") loadBench();
+  if (btn.dataset.tab === "logs") loadAppLog();
 }));
 
 // ------------------------------------------------------------------ live jobs (WebSocket)
@@ -55,6 +84,12 @@ function progressOf(job) {
 
 const MODE = { "2d": "2D", sbs: "VR SBS", ar_roi: "AR ROI" };
 
+const openErrors = new Set();
+document.addEventListener("toggle", (ev) => {
+  const id = ev.target.dataset?.err;
+  if (id) ev.target.open ? openErrors.add(id) : openErrors.delete(id);
+}, true);
+
 function renderJobs() {
   const tbody = $("#jobs-table tbody");
   const visible = jobs.slice().sort((a, b) => a.position - b.position);
@@ -67,15 +102,22 @@ function renderJobs() {
     if (job.status === "queued") actions.push(`<button data-act="up" data-id="${job.id}" title="Move up">↑</button><button data-act="down" data-id="${job.id}" title="Move down">↓</button>`);
     if (["done", "aborted", "failed", "paused"].includes(job.status) && job.id !== currentId) actions.push(`<button data-act="delete" data-id="${job.id}">Remove</button>`);
     if (job.output_name) actions.push(`<a class="button" href="api/files/outputs/${encodeURIComponent(job.output_name)}">Download</a>`);
+    if (job.status !== "queued") actions.push(`<a class="button" href="api/jobs/${job.id}/log?download=true" title="Download the job's full log">Log</a>`);
     const speed = job.status === "running" && p.fps ? `${p.fps.toFixed(2)} fps · ${dur(p.eta_s)}` : "";
     return `<tr class="st-${job.status}">
       <td title="${esc(job.input_name)}">${esc(job.input_name)}</td>
       <td>${MODE[job.settings.mode]} · ${esc(job.settings.model.replace("RelayVSR_", ""))} · GPU ${job.settings.gpus.join(",")}</td>
       <td><span class="status">${job.status}</span>${job.status === "running" && p.phase ? ` <small>${esc(p.phase)}</small>` : ""}
-          ${job.error ? `<details><summary>error</summary><pre>${esc(job.error)}</pre></details>` : ""}</td>
+          ${job.error ? `<br><small class="bad">${esc(job.error.split("\n")[0].slice(0, 90))}${job.error.length > 90 ? "…" : ""}</small>` : ""}</td>
       <td><progress max="100" value="${pct}"></progress> <small>${done}/${total || "?"}</small></td>
       <td><small>${speed}</small></td>
-      <td class="actions">${actions.join(" ")}</td></tr>`;
+      <td class="actions">${actions.join(" ")}</td></tr>
+      ${job.error ? `<tr class="detail st-${job.status}"><td colspan="6">
+        <details data-err="${job.id}" ${openErrors.has(job.id) ? "open" : ""}><summary>error details</summary>
+          <div class="toolbar"><button type="button" data-copy-el="#err-${job.id}">Copy error</button>
+            <button type="button" data-copy-url="api/jobs/${job.id}/log?tail=0">Copy job log</button>
+            <a class="button" href="api/jobs/${job.id}/log?download=true">Download job log</a></div>
+          <pre id="err-${job.id}">${esc(job.error)}</pre></details></td></tr>` : ""}`;
   }).join("") || `<tr><td colspan="6" class="hint">No jobs yet.</td></tr>`;
   renderCurrent();
 }
@@ -99,19 +141,32 @@ function renderCurrent() {
         <p>${esc(p.phase || "")} · frame ${done}/${total || "?"} · ${p.fps ? p.fps.toFixed(2) + " fps" : "–"} · ETA ${dur(p.eta_s) || "–"}</p>
         <p class="hint">${r.src ? `${r.src.width}×${r.src.height} @ ${r.src.fps.toFixed(2)} fps → ${r.out_w}×${r.out_h}` : ""}
           ${r.chunk_len ? ` · chunk ${r.chunk_len} (overlap ${r.overlap})` : ""} ${r.encoder ? ` · ${esc(r.encoder)}` : ""}</p>
+        ${(r.notes || []).length ? `<ul class="notes">${r.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
+        ${p.oom_retries ? `<p class="hint">Out-of-VRAM recoveries: ${p.oom_retries} (tile now ≤ ${Math.floor(Math.sqrt(r.max_tile_pixels || 0))}² px)</p>` : ""}
         <ul>${gpus}</ul>
         <ul>${regions}</ul>
         <div class="row">
           ${job.status === "running" ? `<button data-act="pause" data-id="${job.id}">Pause (frees VRAM)</button>` : ""}
           <button data-act="abort" data-id="${job.id}" class="danger">Abort</button>
-          <button id="log-btn" type="button">Log</button>
+          <button id="log-btn" type="button">${logOpen ? "Hide log" : "Show log"}</button>
+          <button type="button" data-copy-url="api/jobs/${job.id}/log?tail=0">Copy job log</button>
+          <a class="button" href="api/jobs/${job.id}/log?download=true">Download job log</a>
         </div>
-        <pre id="log" class="hidden"></pre>
+        <pre id="log" class="log-view ${logOpen ? "" : "hidden"}">${esc(logText)}</pre>
       </div>
       <img id="preview" src="api/jobs/${job.id}/preview.jpg?t=${Math.floor(Date.now() / 5000)}" onerror="this.style.visibility='hidden'" onload="this.style.visibility='visible'" alt="preview">
     </div>`;
-  $("#log-btn").onclick = async () => { const pre = $("#log"); pre.classList.toggle("hidden"); pre.textContent = await api(`api/jobs/${job.id}/log`); };
+  $("#log-btn").onclick = () => { logOpen = !logOpen; logFetched = 0; renderCurrent(); };
+  if (logOpen && Date.now() - logFetched > 3000) {
+    logFetched = Date.now();
+    api(`api/jobs/${job.id}/log?tail=300`).then((text) => {
+      logText = text;
+      const pre = $("#log");
+      if (pre) { const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20; pre.textContent = text; if (atEnd) pre.scrollTop = pre.scrollHeight; }
+    }).catch(() => {});
+  }
 }
+let logOpen = false, logFetched = 0, logText = "";
 
 document.addEventListener("click", async (ev) => {
   const btn = ev.target.closest("button[data-act]");
@@ -214,6 +269,27 @@ async function probeInput() {
 }
 $("#input-select").addEventListener("change", () => probeInput());
 
+// Same table as video_io.py: max luma samples per level; side <= sqrt(8 * max).
+const LEVEL_PIXELS = {
+  hevc: { "4": 2228224, "4.1": 2228224, "5": 8912896, "5.1": 8912896, "5.2": 8912896, "6": 35651584, "6.1": 35651584, "6.2": 35651584 },
+  h264: { "4": 2097152, "4.1": 2097152, "4.2": 2228224, "5": 5652480, "5.1": 9437184, "5.2": 9437184, "6": 35651584, "6.1": 35651584, "6.2": 35651584 },
+};
+function fitLevel(codec, level, w, h) {
+  const max = (LEVEL_PIXELS[codec] || {})[String(level || "").replace(/\.0$/, "")];
+  if (!max) return null;
+  const side = Math.floor(Math.sqrt(8 * max));
+  if (w * h <= max && Math.max(w, h) <= side) return null;
+  const aspect = h / w;
+  let nw = Math.min(w, Math.floor(Math.sqrt(max / aspect)), side, Math.floor(side / aspect));
+  nw -= nw % 2;
+  while (nw > 2) {
+    const nh = Math.max(2, Math.round((nw * aspect) / 2) * 2);
+    if (nw * nh <= max && nh <= side) return [nw, nh];
+    nw -= 2;
+  }
+  return null;
+}
+
 function updateSizeInfo() {
   if (!probeInfo || !system) { $("#size-info").textContent = ""; return; }
   const m = system.models.find((x) => x.name === $("#model").value);
@@ -225,10 +301,12 @@ function updateSizeInfo() {
   const eyes = mode === "2d" ? 1 : 2;
   const mw = Math.round(probeInfo.width / eyes / d), mh = Math.round(probeInfo.height / d);
   const modelOut = `${mw * scale}×${mh * scale}`;
+  const fit = fitLevel($("#codec").value, $("#level").value, ow, oh);
   $("#size-info").textContent = `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
-    (ow > 8192 && $("#codec").value === "hevc" ? " ⚠ wider than 8192: not playable on Quest / NVENC" : "");
+    (fit ? ` ⚠ too large for level ${$("#level").value}: will be scaled to ${fit[0]}×${fit[1]}` : "") +
+    (fit ? "" : ow > 8192 && $("#codec").value === "hevc" ? " ⚠ wider than 8192: not playable on Quest / NVENC" : "");
 }
-["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec"].includes(e.target.name)) updateSizeInfo(); }));
+["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec", "level"].includes(e.target.name)) updateSizeInfo(); }));
 
 $("#roi-preview-btn").addEventListener("click", async () => {
   const name = $("#input-select").value;
@@ -345,15 +423,16 @@ async function loadBench() {
   $("#calib-table tbody").innerHTML = calib.models.map((m) => {
     if (m.error) return `<tr><td>${esc(m.model)}</td><td colspan="6" class="hint">${esc(m.error)}</td></tr>`;
     const c = m.calibration;
-    const source = !c ? "analytic estimate" : c.manual ? "manual" : `measured on ${esc(c.gpu)}${c.measured_at ? ", " + date(c.measured_at) : ""}`;
+    const source = !c ? (m.limits && Object.keys(m.limits).length ? "analytic estimate + measured limits" : "analytic estimate") : c.manual ? "manual" : `measured on ${esc(c.gpu)}${c.measured_at ? ", " + date(c.measured_at) : ""}`;
+    const limits = Object.entries(m.limits || {}).map(([k, l]) => `${esc(k)}: ≤ ${Math.floor(Math.sqrt(l.pixels))}² px (${esc(l.source)})`).join("<br>");
     const tiles = m.gpus.map((g) => `GPU ${g.index}: ${g.error ? `<span class="bad">${esc(g.error)}</span>` : `${g.max_tile_side}² px (${(g.max_tile_pixels / 1e6).toFixed(2)} MP)${g.offload ? ", offload" : ""}`}`).join("<br>");
     return `<tr><td>${esc(m.model)}</td><td>${source}</td>
       <td>${gibPerMp(m.bytes_per_pixel)}${c ? ` <small class="hint">(est. ${gibPerMp(m.analytic_bytes_per_pixel)})</small>` : ""}</td>
       <td>${gib(m.fixed_bytes)}</td>
       <td><small>${gib(m.resident_bytes.no_offload)} GiB / ${gib(m.resident_bytes.offload)} GiB with offload</small></td>
-      <td><small>${tiles}</small></td>
+      <td><small>${tiles}${limits ? `<br><span class="hint">measured limits: ${limits}</span>` : ""}</small></td>
       <td class="actions"><button type="button" data-calib-edit="${esc(m.model)}" data-mp="${gibPerMp(m.bytes_per_pixel)}" data-fixed="${gib(m.fixed_bytes)}">Edit</button>
-        ${c ? `<button type="button" data-calib-reset="${esc(m.model)}">Reset</button>` : ""}</td></tr>`;
+        ${c || (m.limits && Object.keys(m.limits).length) ? `<button type="button" data-calib-reset="${esc(m.model)}">Reset</button>` : ""}</td></tr>`;
   }).join("") || `<tr><td colspan="7" class="hint">No installed models.</td></tr>`;
   $("#calib-hint").textContent = `Each GPU keeps ${calib.margin_gb} GB free on top of the estimate (VSR_VRAM_MARGIN_GB). Stored in ${calib.path}.`;
   renderTasks();
@@ -385,17 +464,22 @@ function renderTasks() {
     box.classList.remove("hidden");
     const p = latest.params || {};
     const title = latest.kind === "bench" ? `Benchmark: ${esc(p.model)} on GPU ${p.gpu}` : `INT8 conversion: ${esc(p.model)} on ${p.device === "cpu" ? "CPU" : "GPU " + p.device}`;
+    const auto = (pt) => (pt.auto ? ' <small class="hint">auto</small>' : "");
     const points = (latest.points || []).map((pt) => pt.oom
-      ? `<tr><td>${pt.size}²</td><td colspan="4" class="bad">out of memory</td></tr>`
-      : `<tr><td>${pt.size}² → ${pt.out_size}²</td><td>${(pt.pixels / 1e6).toFixed(3)} MP</td><td>${gib(pt.peak_bytes)} GiB</td><td>${pt.fps.toFixed(2)} fps</td><td>${pt.finite ? "ok" : '<span class="bad">NaN/Inf!</span>'}</td></tr>`).join("");
+      ? `<tr><td>${pt.size}²${auto(pt)}</td><td colspan="4" class="bad">out of VRAM</td></tr>`
+      : `<tr><td>${pt.size}² → ${pt.out_size}²${auto(pt)}</td><td>${(pt.pixels / 1e6).toFixed(3)} MP</td><td>${gib(pt.peak_bytes)} GiB</td><td>${pt.fps.toFixed(2)} fps</td><td>${pt.finite ? "ok" : '<span class="bad">NaN/Inf!</span>'}</td></tr>`).join("");
     const r = latest.result || {};
     const prog = latest.progress ? `<p><progress max="${latest.progress.total}" value="${latest.progress.done}" class="big"></progress></p>` : "";
     let summary = "";
+    const limitText = r.smallest_oom ? ` Largest size that runs: <b>${r.largest_ok}²</b> (out of VRAM from ${r.smallest_oom}²)${r.saved ? ", stored as hard tile limit for this GPU size" : ""}.` : "";
+    const maxTile = r.max_tile_pixels ? ` Jobs on this GPU will use tiles up to ≈ ${Math.floor(Math.sqrt(r.max_tile_pixels))}² px input (larger regions are split automatically).` : "";
     if (latest.kind === "bench" && r.bytes_per_pixel) {
-      summary = `<p>Fit: <b>${gibPerMp(r.bytes_per_pixel)} GiB per megapixel</b> + ${gib(r.fixed_bytes)} GiB fixed → max tile on this GPU ≈ ${Math.floor(Math.sqrt(r.max_tile_pixels))}² px input.
+      summary = `<p>Fit: <b>${gibPerMp(r.bytes_per_pixel)} GiB per megapixel</b> + ${gib(r.fixed_bytes)} GiB fixed.${limitText}${maxTile}
         ${r.saved ? "Saved as calibration." : "Not saved."}</p>`;
+    } else if (latest.kind === "bench" && latest.status === "done" && r.largest_ok) {
+      summary = `<p>Only one size ran, so no line was fitted.${limitText}${maxTile}</p>`;
     } else if (latest.kind === "bench" && latest.status === "done") {
-      summary = `<p class="bad">Fewer than two sizes succeeded – calibration unchanged. Try smaller sizes.</p>`;
+      summary = `<p class="bad">Even ${r.smallest_oom || 128}² px ran out of VRAM – the weights probably do not fit: try weight offload "on" or the INT8 model.</p>`;
     } else if (latest.kind === "convert" && r.output) {
       summary = `<p>Wrote ${esc(r.output)} (${bytes(r.wan_bytes)}, ${r.layers} layers, worst weight error ${r.worst_error}) in ${dur(r.seconds)}.</p>`;
     }
@@ -405,7 +489,11 @@ function renderTasks() {
       ${points ? `<table><thead><tr><th>Tile (in → out)</th><th>Input</th><th>Peak VRAM above weights</th><th>Speed</th><th>Output</th></tr></thead><tbody>${points}</tbody></table>` : ""}
       ${summary}
       ${latest.error ? `<pre class="bad">${esc(latest.error)}</pre>` : ""}
-      <details ${running ? "open" : ""}><summary>log</summary><pre>${esc((latest.lines || []).join("\n"))}</pre></details>`;
+      <details ${running ? "open" : ""}><summary>log</summary>
+        <div class="toolbar"><button type="button" data-copy-el="#task-lines">Copy summary</button>
+          ${latest.log_path ? `<button type="button" data-copy-url="api/tasks/${latest.id}/log">Copy full log</button>
+          <a class="button" href="api/tasks/${latest.id}/log?download=true">Download full log</a>` : ""}</div>
+        <pre id="task-lines">${esc((latest.lines || []).join("\n"))}</pre></details>`;
   }
   $("#task-history tbody").innerHTML = tasks.filter((t) => t.status !== "running").map((t) => {
     const r = t.result || {};
@@ -455,6 +543,26 @@ document.addEventListener("click", async (ev) => {
     }
   } catch (err) { alert(err.message); }
 });
+
+// ------------------------------------------------------------------ logs tab
+async function loadAppLog() {
+  const lines = $("#log-lines").value;
+  const pre = $("#app-log");
+  try {
+    const text = await api(`api/logs?tail=${lines}`);
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20 || !pre.textContent;
+    pre.textContent = text;
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+    $("#log-msg").textContent = `updated ${new Date().toLocaleTimeString()}`;
+  } catch (err) { $("#log-msg").textContent = `log unavailable: ${err.message}`; }
+}
+$("#log-refresh").addEventListener("click", loadAppLog);
+$("#log-lines").addEventListener("change", loadAppLog);
+$("#log-copy").addEventListener("click", async (ev) => {
+  try { flash(ev.target, (await copyText(await api("api/logs?tail=0"))) ? "Copied" : "Copy failed"); }
+  catch { flash(ev.target, "Copy failed"); }
+});
+setInterval(() => { if ($("#tab-logs").classList.contains("active") && $("#log-follow").checked) loadAppLog(); }, 3000);
 
 connect();
 loadSystem().catch((err) => console.error(err));

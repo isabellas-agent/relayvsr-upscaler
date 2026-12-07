@@ -133,7 +133,9 @@ def test_ar_roi_mode(app):
 
 
 def test_job_runner_queue(app):
-    from vsrapp import jobs
+    from vsrapp import jobs, logs
+
+    logs.setup()  # INFO level like the server
 
     src = app / "in.mp4"
     make_video.make(src, width=128, height=64, frames=12, audio=False)
@@ -149,3 +151,38 @@ def test_job_runner_queue(app):
     runner.stop()
     assert current["status"] == "done", current["error"]
     assert os.path.exists(current["state"]["output_path"])
+    log_text = (Path(os.environ["VSR_DATA_DIR"]) / "jobs" / job["id"] / "job.log").read_text()
+    assert "gpu0-worker" in log_text and "encoder check ok" in log_text  # worker lines land in the job log
+
+
+def test_level_fit_and_encoder_check(app):
+    from vsrapp import video_io
+
+    w, h = video_io.fit_level("hevc", "6.1", 8640, 4320)  # 4x of 2160p SBS: too big for level 6.1
+    assert w * h <= 35651584 and w % 2 == 0 and h % 2 == 0 and abs(w / h - 2) < 0.01
+    assert video_io.fit_level("hevc", "6.1", 8192, 4096) == (8192, 4096)
+    assert video_io.fit_level("hevc", "", 20000, 10000) == (20000, 10000)
+    codec, options = video_io.encoder_options({"codec": "hevc", "crf": 18, "maxrate_mbps": 10, "level": "4"})
+    video_io.check_encoder(codec, options, 1280, 720, [30, 1])
+    with pytest.raises(ValueError, match="refuses"):
+        video_io.check_encoder(codec, options, 2048, 1152, [30, 1])  # > level 4 picture size
+
+
+def test_oom_recovery_splits_tiles(app, monkeypatch):
+    src = app / "in.mp4"
+    make_video.make(src, width=640, height=320, frames=12, audio=False)
+    common = {"input": str(src), "gpus": [0], "mode": "sbs", "chunk_len": 6, "spatial_overlap": 16, **lossless()}
+    reference, _ = run_job(app, common, job_id="ref")
+    # every 320x320 eye (102400 px) "runs out of VRAM" above 60000 px
+    monkeypatch.setenv("VSR_FAKE_OOM_PIXELS", "60000")
+    out, state = run_job(app, common, job_id="oom")
+    a, b = decode(reference), decode(out)
+    assert len(a) == len(b) == 12
+    diff = max(float(np.abs(x.astype(int) - y.astype(int)).mean()) for x, y in zip(a, b))
+    assert diff < 2.0, diff
+    assert state["resolved"]["max_tile_pixels"] <= 71680
+    assert any("ran out of VRAM" in note for note in state["resolved"]["notes"])
+    from vsrapp import vram
+
+    limits = vram.tile_limits("RelayVSR_X4")
+    assert limits and min(v["pixels"] for v in limits.values()) <= 71680

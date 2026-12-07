@@ -7,6 +7,14 @@ dicts go through the multiprocessing queues.
 Temporal chunks are independent for Relay-VSR: ``RelayVSREngine.restore`` creates a fresh
 seeded RunState (generator, Wan KV, Flash KV) per call, so a chunk gives the same pixels on
 whichever GPU it runs.
+
+Out of VRAM: a unit that hits CUDA OOM is not failed.  The worker frees the memory, lowers its
+tile limit to 70 % of the area that failed and redoes the unit as a grid of smaller overlapping
+sub-tiles (blended with the same ramps as the pipeline's tiles), repeating down to
+``MIN_TILE_PIXELS``.  The new limit is reported to the pipeline (``oom`` message) so later chunks
+are planned with smaller tiles, and stored in the VRAM calibration for the next jobs.  The
+number of frames per chunk does not change VRAM for Relay-VSR (fixed-size KV caches), so tiles
+are the knob that matters.
 """
 
 import logging
@@ -19,21 +27,53 @@ from . import logs
 log = logging.getLogger(__name__)
 
 
+MIN_TILE_PIXELS = 160 * 160
+OOM_SHRINK = 0.7
+
+
 class Aborted(Exception):
     pass
 
 
-def run(gpu_uuid, gpu_index, bundle_name, offload, task_queue, result_queue, abort_event, fake):
+def is_oom(error):
+    text = str(error)
+    return (type(error).__name__ == "OutOfMemoryError" or "out of memory" in text.lower()
+            or "CUBLAS_STATUS_ALLOC_FAILED" in text or "CUDNN_STATUS_ALLOC_FAILED" in text)
+
+
+def _free_cuda(device):
+    import gc
+
+    gc.collect()
+    if device is not None and device.type == "cuda":
+        import torch
+
+        torch.cuda.empty_cache()
+
+
+def run(gpu_uuid, gpu_index, bundle_name, offload, task_queue, result_queue, abort_event, fake, log_path=None):
     # Must happen before torch initialises CUDA in this (spawned) process.
     if not fake:
         os.environ["CUDA_VISIBLE_DEVICES"] = gpu_uuid
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     logs.setup(f"gpu{gpu_index}-worker")
+    if log_path:
+        logs.add_file(log_path)
     log.info("worker pid %d for GPU %d (%s): model %s, offload %s%s", os.getpid(), gpu_index, gpu_uuid,
              bundle_name, offload, " [fake engine]" if fake else "")
     started = time.perf_counter()
     try:
-        engine, device = _load(bundle_name, offload, fake)
+        try:
+            engine, device = _load(bundle_name, offload, fake)
+        except Exception as error:
+            if offload or not is_oom(error):
+                raise
+            log.warning("GPU %d: out of memory while loading the weights; retrying with weight offload", gpu_index)
+            _free_cuda(None)
+            import torch
+
+            torch.cuda.empty_cache()
+            engine, device = _load(bundle_name, True, fake)
     except BaseException as error:
         log.exception("GPU %d: model load failed", gpu_index)
         result_queue.put({"type": "load_error", "gpu": gpu_index, "error": _describe(error)})
@@ -45,6 +85,7 @@ def run(gpu_uuid, gpu_index, bundle_name, offload, task_queue, result_queue, abo
         if abort_event.is_set():
             raise Aborted()
 
+    limit = None  # tile area (model-input px) learned from OOMs on this GPU
     while True:
         task = task_queue.get()
         if task is None:
@@ -55,7 +96,7 @@ def run(gpu_uuid, gpu_index, bundle_name, offload, task_queue, result_queue, abo
         try:
             check()
             _reset_peak(device)
-            _process(engine, device, task, check)
+            limit = _run_unit(engine, device, task, check, limit, gpu_index, result_queue)
             seconds = time.perf_counter() - started
             log.info("GPU %d: unit %s done, %d frames in %.1f s (%.2f fps); %s", gpu_index, task["unit"],
                      task["frames"], seconds, task["frames"] / max(seconds, 1e-6), _memory(device))
@@ -91,8 +132,8 @@ def _reset_peak(device):
 
 def _describe(error):
     text = f"{type(error).__name__}: {error}"
-    if "out of memory" in str(error).lower():
-        text += " -- set more spatial tiles (grid) or raise input_downscale; run `bench` to calibrate VRAM"
+    if is_oom(error) and "offload" not in text:
+        text += " -- set weight offload 'on', raise input_downscale or use the INT8 model"
     return text + "\n" + traceback.format_exc(limit=8)
 
 
@@ -152,6 +193,83 @@ def _check_int8(engine, device):
     log.info("INT8 kernel self-check ok (relative error %.4f vs dequantized GEMM)", error)
 
 
+def _run_unit(engine, device, task, check, limit, gpu_index, result_queue):
+    """Process one unit, splitting it into sub-tiles after CUDA OOM.  Returns the tile limit."""
+    tx0, tx1, ty0, ty1 = task["tile"]
+    area = (tx1 - tx0) * (ty1 - ty0)
+    while True:
+        attempted = area
+        oom = None
+        try:
+            if limit and area > limit:
+                attempted = _process_split(engine, device, task, check, limit)
+            else:
+                _process(engine, device, task, check)
+            return limit
+        except Exception as error:
+            if not is_oom(error):
+                raise
+            oom = f"{type(error).__name__}: {str(error).splitlines()[0][:300]}"
+        # outside the except block so the traceback no longer pins the failed tensors
+        _free_cuda(device)
+        new_limit = int(min(limit or attempted, attempted) * OOM_SHRINK)
+        if new_limit < MIN_TILE_PIXELS:
+            raise RuntimeError(
+                f"out of VRAM even with {int(attempted ** 0.5)}x{int(attempted ** 0.5)} px tiles ({oom}); "
+                "the model weights alone may not fit - set weight offload to 'on', raise input_downscale "
+                "or use the INT8 model")
+        log.warning("GPU %d: unit %s out of VRAM at %d px tile area (%dx%d); retrying with tiles of at most "
+                    "%d px (~%dx%d); %s", gpu_index, task["unit"], attempted, tx1 - tx0, ty1 - ty0, new_limit,
+                    int(new_limit ** 0.5), int(new_limit ** 0.5), _memory(device))
+        limit = new_limit
+        result_queue.put({"type": "oom", "unit": task["unit"], "gpu": gpu_index, "pixels": attempted,
+                          "limit": limit})
+
+
+def _process_split(engine, device, task, check, limit):
+    """Run one unit as a grid of overlapping sub-tiles and blend them into the unit's output.
+
+    Returns the largest sub-tile area (for OOM accounting)."""
+    import numpy as np
+
+    from . import layout
+
+    tx0, tx1, ty0, ty1 = task["tile"]
+    out_w, out_h = task["out_size"]
+    overlap, stride = int(task.get("overlap", 64)), int(task.get("stride", 16))
+    region = layout.Region("unit", 0, 0, tx1 - tx0, ty1 - ty0, 0, 0, out_w, out_h, tx1 - tx0, ty1 - ty0)
+    cols, rows = layout.auto_grid(region.in_w, region.in_h, limit, overlap, stride)
+    layout.plan_tiles(region, cols, rows, overlap, stride)
+    largest = max((t.x1 - t.x0) * (t.y1 - t.y0) for t in region.tiles)
+    log.info("unit %s: %dx%d split into %dx%d sub-tiles (<= %d px each)", task["unit"], tx1 - tx0, ty1 - ty0,
+             cols, rows, largest)
+    paths = []
+    try:
+        for sub in region.tiles:
+            path = f"{task['output']}.sub{sub.index}"
+            paths.append(path)
+            _process(engine, device, {
+                **task, "tile": [tx0 + sub.x0, tx0 + sub.x1, ty0 + sub.y0, ty0 + sub.y1],
+                "out_size": [sub.out_w, sub.out_h], "output": path,
+            }, check)
+        n = task["frames"]
+        parts = [np.memmap(path, dtype=np.uint8, mode="r", shape=(n, sub.out_h, sub.out_w, 3))
+                 for path, sub in zip(paths, region.tiles)]
+        output = np.memmap(task["output"], dtype=np.uint8, mode="w+", shape=(n, out_h, out_w, 3))
+        for index in range(n):
+            check()
+            output[index] = layout.compose_region([part[index] for part in parts], region)
+        output.flush()
+        del output, parts
+    finally:
+        for path in paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    return largest
+
+
 def _process(engine, device, task, check):
     import numpy as np
     import torch
@@ -207,9 +325,15 @@ class FakeEngine:
     def restore(self, frames, seed, sr_ratio=2, chunk_len=16, check=None, postprocess=None):
         import torch.nn.functional as F
 
+        oom_pixels = int(os.environ.get("VSR_FAKE_OOM_PIXELS", "0"))
         for frame in frames:
             if check:
                 check()
+            if oom_pixels and frame.shape[-1] * frame.shape[-2] > oom_pixels:
+                import torch
+
+                raise torch.cuda.OutOfMemoryError(
+                    f"CUDA out of memory (simulated: {frame.shape[-1]}x{frame.shape[-2]} > {oom_pixels} px)")
             x = frame[None].float().div(127.5).sub(1)
             x = F.interpolate(x, scale_factor=self.geometry.scale, mode="bicubic", align_corners=False)
             if self.delay:

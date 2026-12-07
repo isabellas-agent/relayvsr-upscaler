@@ -1,6 +1,8 @@
 """Streaming video decode, segmented encode and final mux (PyAV only, no ffmpeg CLI)."""
 
+import io
 import logging
+import math
 import queue
 import threading
 from fractions import Fraction
@@ -75,6 +77,87 @@ class FrameReader:
 
 # ----------------------------------------------------------------------------- encoding
 
+# Max luma samples per picture (MaxLumaPs) per level.  HEVC: ITU-T H.265 table A.8; H.264:
+# MaxFS (macroblocks) x 256 from H.264 table A-1.  Width and height are each limited to
+# sqrt(8 * MaxLumaPs) as well.  Encoders refuse to open when the frame exceeds the level
+# ("picture dimensions are out of range for specified level").
+HEVC_LEVEL_PIXELS = {
+    "4": 2228224, "4.1": 2228224, "5": 8912896, "5.1": 8912896, "5.2": 8912896,
+    "6": 35651584, "6.1": 35651584, "6.2": 35651584,
+}
+H264_LEVEL_PIXELS = {
+    "4": 8192 * 256, "4.1": 8192 * 256, "4.2": 8704 * 256, "5": 22080 * 256, "5.1": 36864 * 256,
+    "5.2": 36864 * 256, "6": 139264 * 256, "6.1": 139264 * 256, "6.2": 139264 * 256,
+}
+
+
+def level_limit(codec, level):
+    """(max pixels, max side) for a codec level; None when there is no (known) level."""
+    level = str(level or "").strip()
+    if not level:
+        return None
+    if level.endswith(".0"):
+        level = level[:-2]
+    table = HEVC_LEVEL_PIXELS if codec == "hevc" else H264_LEVEL_PIXELS
+    pixels = table.get(level)
+    if pixels is None:
+        return None
+    return pixels, int(math.sqrt(8 * pixels))
+
+
+def fit_level(codec, level, width, height):
+    """Largest even (width, height) with the same aspect ratio that the codec level allows."""
+    limit = level_limit(codec, level)
+    if limit is None:
+        return width, height
+    max_pixels, max_side = limit
+    if width * height <= max_pixels and max(width, height) <= max_side:
+        return width, height
+    aspect = height / width
+    w = width
+    w = min(w, int(math.sqrt(max_pixels / aspect)), max_side, int(max_side / aspect))
+    w -= w % 2
+    while w > 2:
+        h = max(2, int(round(w * aspect / 2.0)) * 2)
+        if w * h <= max_pixels and h <= max_side:
+            return w, h
+        w -= 2
+    return width, height
+
+
+def check_encoder(codec, options, width, height, fps_fraction):
+    """Open the encoder with the job's settings and encode one black frame, in memory.
+
+    Runs before any GPU work so a bad combination (frame too big for the level, NVENC not
+    usable, unknown option) fails the job in seconds instead of after the first chunk.
+    """
+    options = dict(options)
+    if codec in ("libx265", "libx264"):
+        options["preset"] = "ultrafast"  # level / size checks do not depend on the preset
+    buffer = io.BytesIO()
+    try:
+        with av.open(buffer, mode="w", format="mp4") as output:
+            stream = output.add_stream(codec, rate=Fraction(*fps_fraction))
+            stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+            stream.options = options
+            frame = av.VideoFrame(width, height, "yuv420p")
+            for plane in frame.planes:
+                plane.update(bytes(plane.buffer_size))
+            frame.pts = 0
+            for packet in stream.encode(frame):
+                output.mux(packet)
+            for packet in stream.encode(None):
+                output.mux(packet)
+    except Exception as error:
+        log.error("encoder check failed: %s %dx%d options %s: %s", codec, width, height, options, error)
+        raise ValueError(
+            f"the encoder {codec} refuses {width}x{height} with options {options}: {error}. "
+            "The container log has the encoder's own message (e.g. 'x265 [error]: ...'). Typical causes: the "
+            "frame is too large for the selected level, or NVENC is not usable on this GPU/driver."
+        ) from error
+    log.info("encoder check ok: %s %dx%d, options %s", codec, width, height, options)
+
+
 def encoder_options(settings, gpu_index=None):
     """(codec name, options dict) for the job's codec / encoder selection."""
     codec = settings["codec"]
@@ -99,7 +182,7 @@ def encoder_options(settings, gpu_index=None):
             options["level"] = level
         return name, options
     if codec == "hevc":
-        params = ["log-level=error"]
+        params = ["log-level=warning"]  # x265 explains failures on stderr (docker logs)
         if maxrate:
             params += [f"vbv-maxrate={int(maxrate * 1000)}", f"vbv-bufsize={int(maxrate * 2000)}"]
         if level:

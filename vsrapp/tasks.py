@@ -20,8 +20,10 @@ MAX_LINES = 300
 HISTORY = 20
 
 
-def _entry(kind, params, out):
+def _entry(kind, params, out, log_path=None):
     logs.setup(f"{kind}-task")
+    if log_path:
+        logs.add_file(log_path)
     try:
         if kind == "bench":
             from . import bench
@@ -67,6 +69,13 @@ class TaskManager:
         self._proc = None
         self._lock = threading.Lock()
 
+    def get(self, task_id):
+        with self._lock:
+            for task in ([self.current] if self.current else []) + self.history:
+                if task["id"] == task_id:
+                    return task
+        raise KeyError(task_id)
+
     def snapshot(self):
         with self._lock:
             tasks = ([self.current] if self.current else []) + self.history
@@ -90,7 +99,9 @@ class TaskManager:
         log.info("starting %s task %s: %s", kind, task["id"], params)
         ctx = mp.get_context("spawn")
         out = ctx.Queue()
-        proc = ctx.Process(target=_entry, args=(kind, params, out), name=f"{kind}-task", daemon=True)
+        task["log_path"] = str(logs.task_log_path(task["id"]))
+        proc = ctx.Process(target=_entry, args=(kind, params, out, task["log_path"]), name=f"{kind}-task",
+                           daemon=True)
         try:
             proc.start()
         except BaseException:
@@ -142,11 +153,13 @@ class TaskManager:
         with self._lock:
             if kind == "point":
                 task["points"].append(message)
+                auto = " (added automatically)" if message.get("auto") else ""
                 if message.get("oom"):
-                    self._line(task, f"{message['size']}x{message['size']}: out of memory")
+                    self._line(task, f"{message['size']}x{message['size']}: out of VRAM{auto}")
                 else:
                     self._line(task, f"{message['size']}x{message['size']}: peak {message['peak_bytes'] / 2**30:.2f} GiB, "
-                                     f"{message['fps']:.2f} fps" + ("" if message.get("finite", True) else " NON-FINITE OUTPUT"))
+                                     f"{message['fps']:.2f} fps" + ("" if message.get("finite", True) else " NON-FINITE OUTPUT")
+                                     + auto)
             elif kind == "progress":
                 task["progress"] = message
                 self._line(task, message["text"], replace_last=True)
@@ -157,6 +170,9 @@ class TaskManager:
                                      f"weights {message['weights_bytes'] / 2**30:.2f} GiB in VRAM")
             elif kind == "result":
                 task["result"] = {k: v for k, v in message.items() if k != "type"}
+                if message.get("smallest_oom"):
+                    self._line(task, f"largest size that runs: {message.get('largest_ok')}², "
+                                     f"out of VRAM from {message['smallest_oom']}²")
             elif kind == "error":
                 self._line(task, "ERROR " + message["error"])
 
