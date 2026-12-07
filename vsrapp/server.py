@@ -264,7 +264,7 @@ def delete_job(job_id: str):
 def job_preview(job_id: str):
     path = config.JOBS_DIR / job_id / "preview.jpg"
     if not path.exists():
-        raise HTTPException(404)
+        return Response(status_code=204)  # no preview yet (first chunk not done) - not an error
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 

@@ -164,6 +164,15 @@ def _load(bundle_name, offload, fake):
     return engine, device
 
 
+def _package_version(name):
+    try:
+        from importlib.metadata import version
+
+        return version(name)
+    except Exception:
+        return "?"
+
+
 def _check_int8(engine, device):
     """Log the comfy-kitchen backend and compare its INT8 GEMM against a plain dequantized GEMM."""
     import comfy_kitchen
@@ -172,7 +181,7 @@ def _check_int8(engine, device):
 
     try:
         backends = comfy_kitchen.list_backends()
-        log.info("comfy-kitchen %s backends: %s", getattr(comfy_kitchen, "__version__", "?"), {
+        log.info("comfy-kitchen %s backends: %s", _package_version("comfy-kitchen"), {
             name: "ok" if b.get("available") and not b.get("disabled") else (b.get("unavailable_reason") or "disabled")
             for name, b in backends.items()})
     except Exception:
