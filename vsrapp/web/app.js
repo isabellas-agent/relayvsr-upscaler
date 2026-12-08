@@ -58,6 +58,7 @@ $$("nav button").forEach((btn) => btn.addEventListener("click", () => {
   if (btn.dataset.tab === "new") loadSystem();
   if (btn.dataset.tab === "bench") loadBench();
   if (btn.dataset.tab === "logs") loadAppLog();
+  if (btn.dataset.tab === "gpus") loadUsage();
 }));
 
 // ------------------------------------------------------------------ live jobs (WebSocket)
@@ -78,7 +79,9 @@ function connect() {
 function progressOf(job) {
   const p = job.progress || {};
   const total = p.frames_total || job.resolved?.src?.frames || 0;
-  const done = job.status === "done" ? total : (p.frames_written ?? job.state?.frames_written ?? 0);
+  // frames_done includes frames the GPUs have upscaled but that are not encoded yet (chunk still running)
+  const raw = job.status === "done" ? total : (p.frames_done ?? p.frames_written ?? job.state?.frames_written ?? 0);
+  const done = Math.floor(raw);
   return { total, done, pct: total ? Math.min(100, (100 * done) / total) : 0, p };
 }
 
@@ -130,7 +133,7 @@ function renderCurrent() {
   const { total, done, pct, p } = progressOf(job);
   const r = job.resolved || {};
   const gpus = Object.entries(p.gpus || {}).map(([idx, g]) =>
-    `<li>GPU ${idx} ${esc(g.name || "")}: ${esc(g.state || "")}, ${g.units || 0} units${g.last_unit_s ? `, last ${g.last_unit_s}s` : ""}</li>`).join("");
+    `<li>GPU ${idx} ${esc(g.name || "")}: ${esc(g.state || "")}${g.unit ? ` (unit ${esc(g.unit)} ${g.unit_pct} %)` : ""}, ${g.units || 0} units done${g.last_unit_s ? `, last ${g.last_unit_s}s` : ""}</li>`).join("");
   const regions = (p.regions || []).map((rg) =>
     `<li>${esc(rg.name)}: src ${rg.src.join(",")} → model ${rg.model_input.join("×")} → out ${rg.out[2] - rg.out[0]}×${rg.out[3] - rg.out[1]} (${rg.tiles} tile${rg.tiles > 1 ? "s" : ""})</li>`).join("");
   box.innerHTML = `
@@ -138,7 +141,7 @@ function renderCurrent() {
     <div class="current-grid">
       <div>
         <p><progress max="100" value="${pct}" class="big"></progress> ${pct.toFixed(1)} %</p>
-        <p>${esc(p.phase || "")} · frame ${done}/${total || "?"} · ${p.fps ? p.fps.toFixed(2) + " fps" : "–"} · ETA ${dur(p.eta_s) || "–"}</p>
+        <p>${esc(p.phase || "")} · frame ${done}/${total || "?"}${p.frames_written !== undefined && p.frames_written < done ? ` (${p.frames_written} encoded)` : ""} · ${p.fps ? p.fps.toFixed(2) + " fps" : "–"} · ETA ${dur(p.eta_s) || "–"}</p>
         <p class="hint">${r.src ? `${r.src.width}×${r.src.height} @ ${r.src.fps.toFixed(2)} fps → ${r.out_w}×${r.out_h}` : ""}
           ${r.chunk_len ? ` · chunk ${r.chunk_len} (overlap ${r.overlap})` : ""} ${r.encoder ? ` · ${esc(r.encoder)}` : ""}</p>
         ${(r.notes || []).length ? `<ul class="notes">${r.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}
@@ -592,3 +595,132 @@ setInterval(() => { if ($("#tab-logs").classList.contains("active") && $("#log-f
 
 connect();
 loadSystem().catch((err) => console.error(err));
+
+// ------------------------------------------------------------------ GPUs page
+// Samples come from /api/gpus/usage (nvidia-smi every 2 s on the server, 10 min history).
+const usage = { samples: [], keep: 300, busy: false };
+const GIB = 1024;  // nvidia-smi reports MiB
+const num = (v, d = 0) => (v === null || v === undefined ? "–" : Number(v).toFixed(d));
+
+async function loadUsage() {
+  if (usage.busy) return;
+  usage.busy = true;
+  try {
+    const since = usage.samples.length ? usage.samples[usage.samples.length - 1].t : 0;
+    const data = await api(`api/gpus/usage?since=${since}`);
+    usage.keep = data.keep || usage.keep;
+    usage.samples.push(...data.samples);
+    if (usage.samples.length > usage.keep) usage.samples.splice(0, usage.samples.length - usage.keep);
+    usage.job = data.job;
+    $("#gpu-error").textContent = data.error || "";
+    $("#gpu-error").classList.toggle("hidden", !data.error);
+    renderUsage();
+  } catch (err) {
+    $("#gpu-error").textContent = `could not load GPU usage: ${err.message}`;
+    $("#gpu-error").classList.remove("hidden");
+  } finally { usage.busy = false; }
+}
+setInterval(() => { if ($("#tab-gpus").classList.contains("active")) loadUsage(); }, 2000);
+
+function stat(label, value, unit = "", meterPct = null) {
+  return `<div class="stat"><div class="label">${label}</div><div class="value">${value}${unit ? ` <small>${unit}</small>` : ""}</div>${
+    meterPct === null ? "" : `<div class="meter"><span style="width:${Math.max(0, Math.min(100, meterPct)).toFixed(1)}%"></span></div>`}</div>`;
+}
+
+// Single-series line chart with area fill, fixed y range [0, max], crosshair + tooltip on hover.
+function sparkline(id, title, points, max, fmt) {
+  const W = 600, H = 72;
+  const t1 = points.length ? points[points.length - 1].t : Date.now() / 1000;
+  const t0 = t1 - usage.keep * 2;
+  const x = (t) => ((t - t0) / (t1 - t0)) * W;
+  const y = (v) => H - (Math.max(0, Math.min(max, v)) / max) * H;
+  const valid = points.filter((p) => p.v !== null && p.v !== undefined);
+  const line = valid.map((p) => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+  const area = valid.length ? `${x(valid[0].t).toFixed(1)},${H} ${line} ${x(valid[valid.length - 1].t).toFixed(1)},${H}` : "";
+  const last = valid[valid.length - 1];
+  return `<div class="spark" id="${id}" data-t0="${t0}" data-t1="${t1}">
+    <div class="title"><span>${title}</span><span>${last ? fmt(last.v) : "–"}</span></div>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)}">
+      <line class="grid" x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" vector-effect="non-scaling-stroke"/>
+      <line class="grid" x1="0" x2="${W}" y1="${H}" y2="${H}" vector-effect="non-scaling-stroke"/>
+      ${area ? `<polygon class="area" points="${area}"/>` : ""}
+      ${line ? `<polyline class="line" points="${line}" vector-effect="non-scaling-stroke"/>` : ""}
+      <line class="cursor hidden" y1="0" y2="${H}" vector-effect="non-scaling-stroke"/>
+    </svg>
+    <div class="axis"><span>−${Math.round((usage.keep * 2) / 60)} min</span><span>${fmt(max / 2)}</span><span>now · max ${fmt(max)}</span></div>
+    <div class="tip hidden"></div>
+  </div>`;
+}
+const sparkData = {};
+let lastPointer = null;
+document.addEventListener("mousemove", (ev) => { lastPointer = { x: ev.clientX, y: ev.clientY }; sparkHover(ev.clientX, ev.clientY); });
+function sparkHover(clientX, clientY) {
+  const under = document.elementFromPoint(clientX, clientY);
+  const box = under && under.closest && under.closest(".spark");
+  $$(".spark .tip").forEach((tip) => { if (!box || tip.parentElement !== box) tip.classList.add("hidden"); });
+  $$(".spark .cursor").forEach((c) => { if (!box || !box.contains(c)) c.classList.add("hidden"); });
+  if (!box || !sparkData[box.id]) return;
+  const svg = box.querySelector("svg");
+  const rect = svg.getBoundingClientRect();
+  const frac = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  const t0 = parseFloat(box.dataset.t0), t1 = parseFloat(box.dataset.t1);
+  const t = t0 + frac * (t1 - t0);
+  const { points, fmt } = sparkData[box.id];
+  let best = null;
+  for (const p of points) if (p.v !== null && p.v !== undefined && (!best || Math.abs(p.t - t) < Math.abs(best.t - t))) best = p;
+  if (!best || Math.abs(best.t - t) > 10) return;
+  const px = ((best.t - t0) / (t1 - t0));
+  const cursor = svg.querySelector(".cursor");
+  cursor.setAttribute("x1", px * 600); cursor.setAttribute("x2", px * 600); cursor.classList.remove("hidden");
+  const tip = box.querySelector(".tip");
+  tip.textContent = `${new Date(best.t * 1000).toLocaleTimeString()} · ${fmt(best.v)}`;
+  tip.style.left = `${Math.max(60, Math.min(rect.width - 60, px * rect.width))}px`;
+  tip.classList.remove("hidden");
+}
+
+function renderUsage() {
+  const samples = usage.samples;
+  const latest = samples[samples.length - 1];
+  if (!latest) return;
+  $("#gpu-updated").textContent = `updated ${new Date(latest.t * 1000).toLocaleTimeString()} · every 2 s`;
+  const job = usage.job;
+  $("#gpu-job").textContent = job ? `Running job: ${job.input} on GPU ${job.gpus.join(", ")}` : "No job running.";
+  const series = (index, key) => samples.map((s) => ({ t: s.t, v: (s.gpus.find((g) => g.index === index) || {})[key] }));
+  const pct = (v) => `${num(v)} %`;
+  const gib = (v) => `${(v / GIB).toFixed(1)} GiB`;
+  $("#gpu-cards").innerHTML = latest.gpus.map((g) => {
+    const total = g["memory.total"] || 1;
+    const used = g["memory.used"] || 0;
+    const apps = latest.apps.filter((a) => a.gpu_uuid === g.uuid);
+    const inJob = job && job.gpus.includes(g.index);
+    const util = series(g.index, "utilization.gpu");
+    const mem = series(g.index, "memory.used");
+    sparkData[`spark-u-${g.index}`] = { points: util, fmt: pct };
+    sparkData[`spark-m-${g.index}`] = { points: mem, fmt: gib };
+    return `<div class="gpu-card">
+      <h3>GPU ${g.index} · ${esc(g.name)} <small>${esc(g.pstate || "")}${inJob ? " · used by the running job" : ""}</small></h3>
+      <div class="stat-row">
+        ${stat("GPU load", num(g["utilization.gpu"]), "%", g["utilization.gpu"])}
+        ${stat("VRAM", (used / GIB).toFixed(1), `/ ${(total / GIB).toFixed(1)} GiB`, (100 * used) / total)}
+        ${stat("Temperature", num(g["temperature.gpu"]), "°C")}
+        ${stat("Power", num(g["power.draw"]), g["power.limit"] ? `/ ${num(g["power.limit"])} W` : "W")}
+        ${stat("SM clock", num(g["clocks.sm"]), g["clocks.max.sm"] ? `/ ${num(g["clocks.max.sm"])} MHz` : "MHz")}
+        ${g["utilization.encoder"] !== undefined ? stat("NVENC / NVDEC", `${num(g["utilization.encoder"])} / ${num(g["utilization.decoder"])}`, "%") : ""}
+        ${stat("PCIe", g["pcie.link.gen.current"] ? `${g["pcie.link.gen.current"]}×${num(g["pcie.link.width.current"])}` : "–", "gen×lanes")}
+      </div>
+      ${sparkline(`spark-u-${g.index}`, "GPU load", util, 100, pct)}
+      ${sparkline(`spark-m-${g.index}`, "VRAM used", mem, total, gib)}
+      ${apps.length ? `<table><thead><tr><th>PID</th><th>Process</th><th>VRAM</th></tr></thead><tbody>${apps.map((a) =>
+        `<tr><td>${a.pid}</td><td>${esc(a.name)}</td><td>${num(a.memory_mb / GIB, 1)} GiB</td></tr>`).join("")}</tbody></table>`
+        : `<p class="hint">No processes on this GPU.</p>`}
+    </div>`;
+  }).join("") || `<p class="hint">No GPUs found.</p>`;
+  const h = latest.host || {};
+  const gb = (b) => (b / 1024 ** 3).toFixed(1);
+  $("#host-stats").innerHTML = [
+    stat("CPU", num(h.cpu_pct), `% of ${h.cpus || "?"} threads`, h.cpu_pct ?? null),
+    h.ram_total ? stat("RAM", gb(h.ram_used), `/ ${gb(h.ram_total)} GiB`, (100 * h.ram_used) / h.ram_total) : "",
+    h.scratch_total ? stat("Scratch (chunk buffers)", gb(h.scratch_used), `/ ${gb(h.scratch_total)} GiB`, (100 * h.scratch_used) / h.scratch_total) : "",
+  ].join("");
+  if (lastPointer) sparkHover(lastPointer.x, lastPointer.y);  // keep the tooltip across the 2 s re-render
+}

@@ -96,7 +96,8 @@ def run(gpu_uuid, gpu_index, bundle_name, offload, task_queue, result_queue, abo
         try:
             check()
             _reset_peak(device)
-            limit = _run_unit(engine, device, task, check, limit, gpu_index, result_queue)
+            progress = _progress_reporter(task["unit"], gpu_index, result_queue)
+            limit = _run_unit(engine, device, task, check, limit, gpu_index, result_queue, progress)
             seconds = time.perf_counter() - started
             log.info("GPU %d: unit %s done, %d frames in %.1f s (%.2f fps); %s", gpu_index, task["unit"],
                      task["frames"], seconds, task["frames"] / max(seconds, 1e-6), _memory(device))
@@ -202,7 +203,20 @@ def _check_int8(engine, device):
     log.info("INT8 kernel self-check ok (relative error %.4f vs dequantized GEMM)", error)
 
 
-def _run_unit(engine, device, task, check, limit, gpu_index, result_queue):
+def _progress_reporter(unit, gpu_index, result_queue, interval=1.0):
+    """callable(fraction 0..1) that sends the unit's progress to the pipeline, at most once per interval."""
+    last = [0.0]
+
+    def report(fraction):
+        now = time.monotonic()
+        if now - last[0] >= interval:
+            last[0] = now
+            result_queue.put({"type": "progress", "unit": unit, "gpu": gpu_index, "fraction": round(fraction, 4)})
+
+    return report
+
+
+def _run_unit(engine, device, task, check, limit, gpu_index, result_queue, progress=None):
     """Process one unit, splitting it into sub-tiles after CUDA OOM.  Returns the tile limit."""
     tx0, tx1, ty0, ty1 = task["tile"]
     area = (tx1 - tx0) * (ty1 - ty0)
@@ -211,9 +225,9 @@ def _run_unit(engine, device, task, check, limit, gpu_index, result_queue):
         oom = None
         try:
             if limit and area > limit:
-                attempted = _process_split(engine, device, task, check, limit)
+                attempted = _process_split(engine, device, task, check, limit, progress)
             else:
-                _process(engine, device, task, check)
+                _process(engine, device, task, check, progress)
             return limit
         except Exception as error:
             if not is_oom(error):
@@ -235,7 +249,7 @@ def _run_unit(engine, device, task, check, limit, gpu_index, result_queue):
                           "limit": limit})
 
 
-def _process_split(engine, device, task, check, limit):
+def _process_split(engine, device, task, check, limit, progress=None):
     """Run one unit as a grid of overlapping sub-tiles and blend them into the unit's output.
 
     Returns the largest sub-tile area (for OOM accounting)."""
@@ -254,13 +268,15 @@ def _process_split(engine, device, task, check, limit):
              cols, rows, largest)
     paths = []
     try:
-        for sub in region.tiles:
+        count = len(region.tiles)
+        for number, sub in enumerate(region.tiles):
             path = f"{task['output']}.sub{sub.index}"
             paths.append(path)
+            sub_progress = None if progress is None else (lambda f, k=number: progress((k + f) / count))
             _process(engine, device, {
                 **task, "tile": [tx0 + sub.x0, tx0 + sub.x1, ty0 + sub.y0, ty0 + sub.y1],
                 "out_size": [sub.out_w, sub.out_h], "output": path,
-            }, check)
+            }, check, sub_progress)
         n = task["frames"]
         parts = [np.memmap(path, dtype=np.uint8, mode="r", shape=(n, sub.out_h, sub.out_w, 3))
                  for path, sub in zip(paths, region.tiles)]
@@ -279,7 +295,7 @@ def _process_split(engine, device, task, check, limit):
     return largest
 
 
-def _process(engine, device, task, check):
+def _process(engine, device, task, check, progress=None):
     import numpy as np
     import torch
     import torch.nn.functional as F
@@ -317,6 +333,8 @@ def _process(engine, device, task, check):
             engine.restore(inputs(), task["seed"], engine.geometry.scale, n, check, postprocess=to_output)
         ):
             output[index] = pixels
+            if progress is not None:
+                progress((index + 1) / n)
     output.flush()
     del output
 

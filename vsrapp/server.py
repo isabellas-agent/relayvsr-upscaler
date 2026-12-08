@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 
 from . import bundles, config, gpus, logs, roi, settings as job_settings, video_io, vram
+from .monitor import monitor
 from .jobs import JobRunner, JobStore
 from .tasks import TaskManager
 
@@ -102,6 +103,16 @@ def system():
         "fake_engine": config.FAKE_ENGINE,
         "disk": {"total": usage.total, "free": usage.free},
     }
+
+
+@app.get("/api/gpus/usage")
+def gpu_usage(since: float = 0.0):
+    """Resource usage samples (GPUs, GPU processes, host) newer than ``since``; see monitor.py."""
+    data = monitor.snapshot(since)
+    job = store.get(runner.current) if runner.current else None
+    data["job"] = ({"id": job["id"], "input": Path(job["settings"]["input"]).name, "gpus": job["settings"]["gpus"],
+                    "status": job["status"]} if job else None)
+    return data
 
 
 @app.post("/api/models/{name}/download")

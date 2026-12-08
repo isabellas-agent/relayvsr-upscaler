@@ -11,6 +11,7 @@
   <h1>Relay-VSR Upscaler</h1>
   <nav>
     <button data-tab="jobs" class="active">Jobs</button>
+    <button data-tab="gpus">GPUs</button>
     <button data-tab="new">New job</button>
     <button data-tab="files">Files</button>
     <button data-tab="bench">Benchmark &amp; models</button>
@@ -195,6 +196,23 @@
     <div class="card">
       <h2>Task history</h2>
       <table id="task-history"><thead><tr><th>Started</th><th>Task</th><th>Status</th><th>Result</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================================================= GPUs -->
+  <section id="tab-gpus" class="tab">
+    <div class="card">
+      <div class="row spread">
+        <h2>GPU usage</h2>
+        <span class="hint" id="gpu-updated"></span>
+      </div>
+      <p class="hint" id="gpu-job"></p>
+      <p class="bad hidden" id="gpu-error"></p>
+      <div id="gpu-cards" class="gpu-grid"></div>
+    </div>
+    <div class="card">
+      <h2>Host</h2>
+      <div id="host-stats" class="stat-row"></div>
     </div>
   </section>
 

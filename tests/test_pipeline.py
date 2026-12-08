@@ -246,3 +246,21 @@ def test_short_video_is_split_across_gpus(app):
     assert two == 24 and 40 - (two - 4) > 0  # 2 GPUs: two chunks of 24 (20 + 4 overlap)
     assert resolve_chunk_len(base, {**src, "frames": 10000}, 4096, 4096, 2) == 48
     assert resolve_chunk_len({**base, "chunk_len": 30}, src, 4096, 4096, 2) == 30  # explicit value wins
+
+
+def test_progress_moves_inside_a_chunk(app, monkeypatch):
+    """One chunk only: the bar must move before the chunk is written (per-frame worker progress)."""
+    from vsrapp import pipeline, settings as job_settings
+
+    monkeypatch.setenv("VSR_FAKE_DELAY", "0.15")
+    src = app / "one_chunk.mp4"
+    make_video.make(src, width=64, height=64, frames=30, audio=False)
+    s = job_settings.normalize({"input": str(src), "gpus": [0], "mode": "2d", "chunk_len": 30, **lossless()})
+    reports = []
+    outcome = pipeline.Pipeline("progress", s, {}, lambda st, p: reports.append(dict(p)),
+                                threading.Event(), threading.Event()).run()
+    assert outcome == "done"
+    partial = [p for p in reports if p.get("frames_written") == 0 and 0 < p.get("frames_done", 0) < 30]
+    assert partial, [(p.get("frames_done"), p.get("frames_written")) for p in reports]
+    assert any(g.get("unit_pct") for p in partial for g in p["gpus"].values())
+    assert reports[-1]["frames_done"] == 30

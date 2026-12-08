@@ -181,3 +181,19 @@ def test_bench_calibration_and_convert_api(env):
         failed = wait_task(client)
         assert failed["status"] == "failed" and failed["error"]
         assert client.get("/api/tasks").json()[0]["id"] == failed["id"]
+
+
+def test_gpu_usage_api(env):
+    from fastapi.testclient import TestClient
+
+    from vsrapp import server
+
+    with TestClient(server.app) as client:
+        data = client.get("/api/gpus/usage").json()
+        assert data["error"] is None and data["job"] is None and data["samples"]
+        gpus = data["samples"][-1]["gpus"]
+        assert [g["index"] for g in gpus] == [0, 1]
+        assert all(g["memory.total"] and 0 <= g["utilization.gpu"] <= 100 for g in gpus)
+        assert "ram_total" in data["samples"][-1]["host"]
+        later = client.get(f"/api/gpus/usage?since={data['samples'][-1]['t']}").json()
+        assert all(sample["t"] > data["samples"][-1]["t"] for sample in later["samples"])

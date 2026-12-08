@@ -49,6 +49,8 @@ class Chunk:
     roi_boxes: dict | None
     discard: bool = False  # recomputed only for the crossfade tail after a resume
     remaining: int = 0
+    units: int = 0
+    new_frames: int = 0  # frames this chunk adds to the output (without the overlap it repeats)
     done: threading.Event = field(default_factory=threading.Event)
     outputs: dict = field(default_factory=dict)  # (region, tile) -> path
 
@@ -101,6 +103,9 @@ class Pipeline:
         self.progress = {}
         self._lock = threading.Lock()
         self._units = {}
+        self._unit_progress = {}  # unit id -> fraction done, from the GPU workers
+        self._inflight = {}  # chunk index -> Chunk, dispatched and not yet released
+        self._last_tick = 0.0
         self._gpu_stats = {}
         self._last_preview = 0.0
         self._finished = False
@@ -360,6 +365,7 @@ class Pipeline:
                 try:
                     item = chunk_q.get(timeout=0.5)
                 except queue.Empty:
+                    self._tick(started, frames_at_start)
                     continue
                 if item == _EOS:
                     for frame in pending or []:
@@ -381,6 +387,7 @@ class Pipeline:
                 chunk = item
                 while not chunk.done.wait(0.5):
                     self._check_abort()
+                    self._tick(started, frames_at_start)
                 self._check_abort()
                 pending = self._assemble(chunk, r, overlap, pending, writer)
                 self._release_chunk(chunk)
@@ -477,6 +484,7 @@ class Pipeline:
                 del buffer
                 chunk = self._plan_chunk(r, index, index * step, count, path, boxes)
                 chunk.discard = index < next_chunk
+                chunk.new_frames = 0 if chunk.discard else new
                 self._dispatch(chunk, r)
                 chunk_q.put(chunk)
                 index += 1
@@ -562,8 +570,9 @@ class Pipeline:
                     "overlap": self.s["spatial_overlap"],
                     "stride": r["wan_stride"],
                 })
-        chunk.remaining = len(units)
+        chunk.remaining = chunk.units = len(units)
         with self._lock:
+            self._inflight[chunk.index] = chunk
             for unit in units:
                 self._units[unit["unit"]] = chunk
         for unit in units:
@@ -588,14 +597,25 @@ class Pipeline:
             except (EOFError, OSError):
                 return
             kind = message["type"]
-            if kind == "done":
+            if kind == "progress":
+                with self._lock:
+                    if message["unit"] in self._units:
+                        self._unit_progress[message["unit"]] = float(message["fraction"])
+                        stats = self._gpu_stats.setdefault(message["gpu"], {"units": 0, "busy_s": 0.0})
+                        stats["state"] = "running"
+                        stats["unit"] = message["unit"]
+                        stats["unit_pct"] = round(100 * float(message["fraction"]), 1)
+            elif kind == "done":
                 with self._lock:
                     chunk = self._units.pop(message["unit"], None)
+                    self._unit_progress.pop(message["unit"], None)
                     stats = self._gpu_stats.setdefault(message["gpu"], {"units": 0, "busy_s": 0.0})
                     stats["units"] += 1
                     stats["busy_s"] += message["seconds"]
                     stats["last_unit_s"] = round(message["seconds"], 2)
                     stats["state"] = "running"
+                    stats.pop("unit", None)
+                    stats.pop("unit_pct", None)
                 if chunk is not None:
                     chunk.remaining -= 1
                     if chunk.remaining == 0:
@@ -676,6 +696,8 @@ class Pipeline:
         return new_pending
 
     def _release_chunk(self, chunk):
+        with self._lock:
+            self._inflight.pop(chunk.index, None)
         chunk.input_path.unlink(missing_ok=True)
         for path in chunk.outputs.values():
             Path(path).unlink(missing_ok=True)
@@ -698,18 +720,46 @@ class Pipeline:
         cv2.imwrite(str(tmp), bgr, [cv2.IMWRITE_JPEG_QUALITY, 85])
         tmp.replace(self.job_dir / "preview.jpg")
 
+    def _frames_in_progress(self):
+        """Frames of the dispatched chunks that the GPUs have already upscaled (estimate).
+
+        A chunk is only written once all its tiles are done, which with a slow model can take
+        minutes; the workers report per-frame progress so the bar moves in between."""
+        with self._lock:
+            done = 0.0
+            for chunk in self._inflight.values():
+                if not chunk.units or not chunk.new_frames:
+                    continue
+                partial = sum(f for unit, f in self._unit_progress.items() if self._units.get(unit) is chunk)
+                fraction = min(1.0, (chunk.units - chunk.remaining + partial) / chunk.units)
+                done += chunk.new_frames * fraction
+            return done
+
+    def _tick(self, started, frames_at_start, every=2.0):
+        """Report progress while waiting for chunks (throttled)."""
+        now = time.time()
+        if now - self._last_tick >= every:
+            self._last_tick = now
+            self.report(self.state, self._progress_snapshot(started, frames_at_start))
+
     def _progress_snapshot(self, started=None, frames_at_start=0, chunk=None):
         r = self.state.get("resolved", {})
         total = r.get("src", {}).get("frames") or 0
         written = self.state.get("frames_written", 0)
+        estimate = written + self._frames_in_progress()
+        if total:
+            estimate = min(estimate, total)
         progress = dict(self.progress)
-        progress.update({"frames_written": written, "frames_total": total, "gpus": self._gpu_stats})
+        with self._lock:
+            gpu_stats = {index: dict(stats) for index, stats in self._gpu_stats.items()}
+        progress.update({"frames_written": written, "frames_done": round(max(written, estimate), 1),
+                         "frames_total": total, "gpus": gpu_stats})
         if started:
             elapsed = max(1e-6, time.time() - started)
-            fps = (written - frames_at_start) / elapsed
-            progress["fps"] = round(fps, 3)
+            fps = (estimate - frames_at_start) / elapsed
+            progress["fps"] = round(max(0.0, fps), 3)
             if fps > 0 and total:
-                progress["eta_s"] = int(max(0, total - written) / fps)
+                progress["eta_s"] = int(max(0, total - estimate) / fps)
         if chunk is not None:
             progress["chunk"] = chunk.index
             progress["regions"] = [region.to_dict() for region in chunk.regions]
