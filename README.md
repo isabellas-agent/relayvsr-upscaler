@@ -23,11 +23,11 @@ ComfyUI removed (`vsrapp/model/`).
   - One worker process per selected GPU, each with its own engine.
   - `(chunk, tile)` units go to the next free GPU.
   - Relay-VSR keeps no state between temporal chunks (`restore()` creates fresh seeded KV caches), so output does not depend on which GPU processed a chunk.
-- **Auto tiling**: the spatial grid is sized from the **smallest VRAM among the selected GPUs**, using a VRAM model. VRAM grows with tile area, not with `chunk_len`. `chunk_len` is sized from host RAM.
+- **Auto tiling**: the spatial grid is sized from the **smallest VRAM among the selected GPUs**, using a VRAM model. VRAM grows with tile area, not with `chunk_len`. `chunk_len` is sized from host RAM, and with several GPUs a short video is cut into at least one chunk per GPU (e.g. 40 frames on 2 GPUs: 2 chunks of 24 with 4 frames overlap), because GPUs share the work by chunk and by tile.
 - **Input modes**:
   - `2d`: the whole frame, with optional overlapping tiles.
   - `sbs`: a VR SBS video is split into the left and right eye. Nothing is blended across the center seam. Each eye can be tiled with overlap.
-  - Both VR modes require full side-by-side input (width = 2 × height, 1 % tolerance). Anything else (2D, half-SBS 32:9, top-bottom) is refused when the job is queued, and the form warns as soon as the file is chosen. Advanced → *Accept any aspect ratio* overrides this.
+  - Both VR modes require full side-by-side input (width = 2 × height, 1 % tolerance). Anything else (2D, half-SBS 32:9, top-bottom) is refused when the job is queued, and the job form only offers the VR modes for side-by-side files. Advanced → *Accept any aspect ratio* overrides this.
   - `ar_roi`: for AR SBS videos, only the passthrough ROI of each eye goes through the model, and the rest is a Lanczos resize of the original frame. The ROI is detected **per chunk** with the control-mask method from vr2ar-converter-v3 (or once per video). The upscaled ROI is pasted back sharp, with no feathering.
 - **Input downscale ×N**, available in every mode, before the model runs.
 - **Output presets**:

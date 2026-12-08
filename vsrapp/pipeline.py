@@ -59,6 +59,11 @@ def resolve_chunk_len(settings, src, out_w, out_h, n_gpus):
     in_flight = max(2, n_gpus + 1)
     per_frame = src["width"] * src["height"] * 3 + out_w * out_h * 3 * 1.4
     length = int(config.RAM_BUDGET_GB * 1024**3 / (in_flight * per_frame))
+    frames = int(src.get("frames") or 0)
+    if n_gpus > 1 and frames:
+        # GPUs share the work by chunk (and by tile when a frame needs several tiles), so a short
+        # video in one 48-frame chunk would keep all but one GPU idle: split it into >= one chunk per GPU
+        length = min(length, -(-frames // n_gpus) + settings["chunk_overlap"])
     return max(settings["chunk_overlap"] + 4, min(48, max(8, length)))
 
 

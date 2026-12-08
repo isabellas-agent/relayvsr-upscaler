@@ -234,3 +234,15 @@ def test_vr_modes_require_full_sbs(app):
         check(sbs, {"width": 3840, "height": 1080})
     with pytest.raises(ValueError, match="top-bottom"):
         check(sbs, {"width": 1920, "height": 1920})
+
+
+def test_short_video_is_split_across_gpus(app):
+    from vsrapp.pipeline import resolve_chunk_len
+
+    base = {"chunk_len": 0, "chunk_overlap": 4}
+    src = {"width": 2048, "height": 2048, "frames": 40}
+    assert resolve_chunk_len(base, src, 4096, 4096, 1) == 48  # 1 GPU: one chunk
+    two = resolve_chunk_len(base, src, 4096, 4096, 2)
+    assert two == 24 and 40 - (two - 4) > 0  # 2 GPUs: two chunks of 24 (20 + 4 overlap)
+    assert resolve_chunk_len(base, {**src, "frames": 10000}, 4096, 4096, 2) == 48
+    assert resolve_chunk_len({**base, "chunk_len": 30}, src, 4096, 4096, 2) == 30  # explicit value wins

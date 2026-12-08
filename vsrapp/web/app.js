@@ -263,10 +263,24 @@ async function probeInput() {
     probeInfo = await api(`api/probe?input=${encodeURIComponent(name)}`);
     const pi = probeInfo;
     $("#input-info").textContent = `${pi.width}×${pi.height} · ${pi.fps.toFixed(2)} fps · ${pi.frames} frames · ${pi.codec}${pi.audio ? " · audio " + pi.audio : ""}`;
-    if (pi.width >= 2 * pi.height && $("#mode").value === "2d") { $("#mode").value = "sbs"; $("#mode").dispatchEvent(new Event("change")); }
+    if (isSbs(pi) && $("#mode").value === "2d") { $("#mode").value = "sbs"; $("#mode").dispatchEvent(new Event("change")); }
   } catch (err) { $("#input-info").textContent = `probe failed: ${err.message}`; }
+  updateModeOptions();
   updateSizeInfo();
 }
+// Full side-by-side: width = 2 × height (same 1 % tolerance as settings.check_input).
+const isSbs = (pi) => Math.abs(pi.width - 2 * pi.height) <= 0.02 * pi.height;
+// VR SBS / AR ROI are only offered for side-by-side input, unless "Accept any aspect ratio" is ticked.
+function updateModeOptions() {
+  const offer = !probeInfo || isSbs(probeInfo) || form.allow_any_aspect.checked;
+  for (const value of ["sbs", "ar_roi"]) {
+    const option = $(`#mode option[value="${value}"]`);
+    option.hidden = option.disabled = !offer;
+  }
+  if (!offer && $("#mode").value !== "2d") { $("#mode").value = "2d"; $("#mode").dispatchEvent(new Event("change")); }
+  $("#mode-hint").textContent = offer ? "" : `VR modes hidden: ${probeInfo.width}×${probeInfo.height} is not side-by-side (width ≠ 2 × height)`;
+}
+form.allow_any_aspect.addEventListener("change", updateModeOptions);
 $("#input-select").addEventListener("change", () => probeInput());
 
 // Same tables as video_io.py: max luma samples per picture / per second per level; side <=
