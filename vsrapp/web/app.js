@@ -651,6 +651,8 @@ async function loadUsage() {
     usage.keep = data.keep || usage.keep;
     usage.samples.push(...data.samples);
     if (usage.samples.length > usage.keep) usage.samples.splice(0, usage.samples.length - usage.keep);
+    const newest = usage.samples.length ? usage.samples[usage.samples.length - 1].t : 0;
+    while (usage.samples.length && usage.samples[0].t < newest - usage.keep * 2) usage.samples.shift();
     usage.job = data.job;
     $("#gpu-error").textContent = data.error || "";
     $("#gpu-error").classList.toggle("hidden", !data.error);
@@ -674,17 +676,26 @@ function sparkline(id, title, points, max, fmt) {
   const t0 = t1 - usage.keep * 2;
   const x = (t) => ((t - t0) / (t1 - t0)) * W;
   const y = (v) => H - (Math.max(0, Math.min(max, v)) / max) * H;
-  const valid = points.filter((p) => p.v !== null && p.v !== undefined);
-  const line = valid.map((p) => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
-  const area = valid.length ? `${x(valid[0].t).toFixed(1)},${H} ${line} ${x(valid[valid.length - 1].t).toFixed(1)},${H}` : "";
+  // only the visible window; history can be older (sampling pauses while nobody has the page open)
+  const valid = points.filter((p) => p.v !== null && p.v !== undefined && p.t >= t0);
+  // break the line where samples are missing instead of drawing a slope across the gap
+  const segments = [];
+  for (const p of valid) {
+    const seg = segments[segments.length - 1];
+    if (!seg || p.t - seg[seg.length - 1].t > 10) segments.push([p]); else seg.push(p);
+  }
+  const shapes = segments.map((seg) => {
+    const line = seg.map((p) => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+    const area = `${x(seg[0].t).toFixed(1)},${H} ${line} ${x(seg[seg.length - 1].t).toFixed(1)},${H}`;
+    return `<polygon class="area" points="${area}"/><polyline class="line" points="${line}" vector-effect="non-scaling-stroke"/>`;
+  }).join("");
   const last = valid[valid.length - 1];
   return `<div class="spark" id="${id}" data-t0="${t0}" data-t1="${t1}">
     <div class="title"><span>${title}</span><span>${last ? fmt(last.v) : "–"}</span></div>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${esc(title)}">
       <line class="grid" x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" vector-effect="non-scaling-stroke"/>
       <line class="grid" x1="0" x2="${W}" y1="${H}" y2="${H}" vector-effect="non-scaling-stroke"/>
-      ${area ? `<polygon class="area" points="${area}"/>` : ""}
-      ${line ? `<polyline class="line" points="${line}" vector-effect="non-scaling-stroke"/>` : ""}
+      ${shapes}
       <line class="cursor hidden" y1="0" y2="${H}" vector-effect="non-scaling-stroke"/>
     </svg>
     <div class="axis"><span>−${Math.round((usage.keep * 2) / 60)} min</span><span>${fmt(max / 2)}</span><span>now · max ${fmt(max)}</span></div>
