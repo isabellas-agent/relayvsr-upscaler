@@ -426,6 +426,18 @@ def _unique(directory, name):
     return candidate
 
 
+def _same_upload(directory, name, size):
+    """An existing upload of this name (or its automatic renames name_1, name_2, ...) with this byte size."""
+    stem, suffix = Path(name).stem, Path(name).suffix
+    candidate, counter = directory / name, 1
+    while candidate.exists():
+        if candidate.is_file() and candidate.stat().st_size == size:
+            return candidate
+        candidate = directory / f"{stem}_{counter}{suffix}"
+        counter += 1
+    return None
+
+
 def _partial(upload_id):
     if not re.fullmatch(r"[0-9a-f]{32}", upload_id):
         raise HTTPException(404)
@@ -439,10 +451,16 @@ async def upload_start(request: Request):
     size = int(body["size"])
     if size <= 0:
         raise HTTPException(400, "empty file")
+    name = _safe_name(body["filename"])
+    existing = _same_upload(config.UPLOAD_DIR, name, size)
+    if existing is not None:
+        # same name and byte size: already uploaded, nothing to transfer (a different size gets name_1, ...)
+        log.info("upload of %s skipped: already stored as %s (%.1f MiB)", name, existing.name, size / 2**20)
+        return {"id": None, "offset": size, "done": True, "name": existing.name, "existing": True}
     upload_id = uuid.uuid4().hex
     log.info("upload %s started: %s (%.1f MiB)", upload_id, body["filename"], size / 2**20)
     part, meta = _partial(upload_id)
-    meta.write_text(json.dumps({"filename": _safe_name(body["filename"]), "size": size}))
+    meta.write_text(json.dumps({"filename": name, "size": size}))
     part.touch()
     return {"id": upload_id, "offset": 0}
 
@@ -472,10 +490,16 @@ async def upload_chunk(upload_id: str, request: Request, offset: int):
     current = part.stat().st_size
     if current < info["size"]:
         return {"offset": current, "done": False}
+    meta.unlink(missing_ok=True)
+    existing = _same_upload(config.UPLOAD_DIR, info["filename"], current)
+    if existing is not None:  # the same file finished uploading in parallel (e.g. two browser tabs)
+        part.unlink(missing_ok=True)
+        log.info("upload complete: %s is already stored as %s; kept one copy", info["filename"], existing.name)
+        return {"offset": current, "done": True, "name": existing.name, "existing": True}
     target = _unique(config.UPLOAD_DIR, info["filename"])
     part.replace(target)
-    meta.unlink(missing_ok=True)
-    log.info("upload complete: %s (%.1f MiB)", target.name, current / 2**20)
+    log.info("upload complete: %s (%.1f MiB)%s", target.name, current / 2**20,
+             "" if target.name == info["filename"] else f"; renamed, {info['filename']} exists with another size")
     return {"offset": current, "done": True, "name": target.name}
 
 

@@ -267,3 +267,32 @@ def test_app_log_starts_at_server_start(env):
         everything = client.get("/api/logs?tail=0&previous=true").text
         assert everything.index("ROTATED OLD LINE") < everything.index("PREVIOUS RUN LINE") < everything.index("CURRENT RUN LINE")
         assert "PREVIOUS RUN LINE" in client.get("/api/logs?download=true&previous=true").text
+
+
+def test_upload_same_name_and_size_is_stored_once(env):
+    from fastapi.testclient import TestClient
+
+    from vsrapp import config, server
+
+    def upload(client, name, data):
+        start = client.post("/api/uploads", json={"filename": name, "size": len(data)}).json()
+        if start.get("existing"):
+            return start
+        return client.put(f"/api/uploads/{start['id']}?offset=0", content=data).json()
+
+    with TestClient(server.app) as client:
+        first = upload(client, "clip.mkv", b"a" * 1000)
+        assert first["done"] and first["name"] == "clip.mkv" and not first.get("existing")
+        again = upload(client, "clip.mkv", b"a" * 1000)  # same name, same size: no transfer, same file
+        assert again == {"id": None, "offset": 1000, "done": True, "name": "clip.mkv", "existing": True}
+        other = upload(client, "clip.mkv", b"b" * 2000)  # same name, different size: renamed
+        assert other["name"] == "clip_1.mkv" and not other.get("existing")
+        assert upload(client, "clip.mkv", b"b" * 2000)["name"] == "clip_1.mkv"  # matches the renamed copy
+        assert sorted(p.name for p in config.UPLOAD_DIR.iterdir() if p.is_file()) == ["clip.mkv", "clip_1.mkv"]
+        # two identical uploads running in parallel end up as one file
+        a = client.post("/api/uploads", json={"filename": "par.mp4", "size": 10}).json()
+        b = client.post("/api/uploads", json={"filename": "par.mp4", "size": 10}).json()
+        assert client.put(f"/api/uploads/{a['id']}?offset=0", content=b"x" * 10).json()["name"] == "par.mp4"
+        res = client.put(f"/api/uploads/{b['id']}?offset=0", content=b"x" * 10).json()
+        assert res["name"] == "par.mp4" and res["existing"]
+        assert not (config.UPLOAD_DIR / "par_1.mp4").exists()

@@ -36,6 +36,8 @@ ComfyUI removed (`vsrapp/model/`).
 - **Encoder dropdown**: `auto`, `nvenc:<gpu>`, `libx265` or `libx264`. `auto` uses NVENC on any GPU that has it, even one not selected for upscaling.
 - **Uploads, downloads and file manager**:
   - Uploads are chunked and resumable, so multi-GB files and reverse-proxy body-size limits are not a problem.
+  - The New job form has only an **Upload video** button (no list of all uploads). A file with the same name and byte size as one on the server is not uploaded again; a different file with the same name is stored as `name_1.ext`. Earlier uploads: Files tab → **New job**.
+  - **Input downscale ÷** divides width and height before the model upscales: 2.0 = 50 %, 4.0 = 25 %; the form shows the resulting size.
   - Downloads support HTTP Range.
   - The file manager shows disk usage and supports single and bulk delete. Files used by jobs are locked. Nothing is deleted automatically.
 - **GPUs tab**: live usage of every GPU from `nvidia-smi` every 2 s: load %, VRAM, temperature, power, SM clock, NVENC/NVDEC load, PCIe link, the processes using each GPU, and charts of load and VRAM for the last 10 minutes. It also shows host CPU, RAM and scratch space (`/dev/shm`) and which GPUs the running job uses. Sampling runs only while the page is open (it stops 60 s after the last request). The same data is at `GET /api/gpus/usage`.

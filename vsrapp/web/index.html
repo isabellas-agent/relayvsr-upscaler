@@ -42,11 +42,16 @@
       <fieldset>
         <legend>Input</legend>
         <div class="row">
-          <label>Video <select name="input" id="input-select" required></select></label>
-          <label class="file-btn">Upload…<input type="file" id="upload-file" accept="video/*,.mkv,.mp4,.mov,.webm"></label>
+          <label class="file-btn">Upload video…<input type="file" id="upload-file" accept="video/*,.mkv,.mp4,.mov,.webm"></label>
+          <input type="hidden" name="input" id="input-select">
+          <span id="input-name" class="hint">no video chosen</span>
         </div>
+        <p class="hint">A file with the same name and size as one already on the server is not uploaded again; a different file with the same name is stored as <code>name_1</code>. Earlier uploads: Files tab → <b>New job</b>.</p>
         <div id="upload-progress" class="hidden"><progress max="100" value="0"></progress> <span></span></div>
         <div id="input-info" class="hint"></div>
+        <p class="hint">Input downscale shrinks the video <b>before</b> the model upscales it: width and height are divided by this
+          value, so <b>2.0 = 50 %</b> (a quarter of the pixels), 4.0 = 25 %. The model output is input ÷ downscale × model scale
+          (e.g. 3400×1700 ÷ 2 × 4 = 6800×3400); if an output width is set (presets), that is then resized to it. Use it when the source is soft or noisy at full size, or to save time and VRAM.</p>
         <div class="row">
           <label>Mode
             <select name="mode" id="mode">
@@ -56,8 +61,9 @@
             </select>
             <small class="hint" id="mode-hint"></small>
           </label>
-          <label>Input downscale ×
+          <label>Input downscale ÷
             <input type="number" name="input_downscale" value="1.0" min="1" max="16" step="0.05">
+            <small class="hint" id="downscale-hint">1 = original size</small>
           </label>
         </div>
       </fieldset>

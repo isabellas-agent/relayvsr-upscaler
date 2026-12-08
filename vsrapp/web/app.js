@@ -157,7 +157,10 @@ function renderCurrent() {
         </div>
         <pre id="log" class="log-view ${logOpen ? "" : "hidden"}">${esc(logText)}</pre>
       </div>
-      <img id="preview" src="api/jobs/${job.id}/preview.jpg?t=${Math.floor(Date.now() / 5000)}" onerror="this.style.visibility='hidden'" onload="this.style.visibility='visible'" alt="preview">
+      <div class="preview-box" style="aspect-ratio: ${r.out_w && r.out_h ? `${r.out_w} / ${r.out_h}` : "16 / 9"}">
+        <img id="preview" src="api/jobs/${job.id}/preview.jpg?t=${Math.floor(Date.now() / 5000)}" onerror="this.style.visibility='hidden'" onload="this.style.visibility='visible'" alt="">
+        <span>preview after the first chunk</span>
+      </div>
     </div>`;
   $("#log-btn").onclick = () => { logOpen = !logOpen; logFetched = 0; renderCurrent(); };
   if (logOpen && Date.now() - logFetched > 3000) {
@@ -248,13 +251,12 @@ $("#mode").addEventListener("change", () => {
 });
 
 let probeInfo = null;
+// The input is chosen by uploading (or Files tab → New job); no dropdown of all uploads.
 async function loadInputs(select) {
-  const files = await api("api/files");
-  const sel = $("#input-select");
-  const prev = select || sel.value;
-  sel.innerHTML = `<option value="">– choose or upload –</option>` +
-    files.uploads.map((f) => `<option value="${esc(f.name)}">${esc(f.name)} (${bytes(f.size)})</option>`).join("");
-  if (prev) sel.value = prev;
+  const input = $("#input-select");
+  if (select !== undefined) input.value = select;
+  $("#input-name").textContent = input.value || "no video chosen";
+  $("#input-name").classList.toggle("hint", !input.value);
   await probeInput();
 }
 async function probeInput() {
@@ -284,7 +286,13 @@ function updateModeOptions() {
   $("#mode-hint").textContent = offer ? "" : `VR modes hidden: ${probeInfo.width}×${probeInfo.height} is not side-by-side (width ≠ 2 × height)`;
 }
 form.allow_any_aspect.addEventListener("change", updateModeOptions);
-$("#input-select").addEventListener("change", () => probeInput());
+// Files tab → "New job" on an earlier upload
+document.addEventListener("click", async (ev) => {
+  const name = ev.target.dataset?.useInput;
+  if (name === undefined) return;
+  $("nav button[data-tab=new]").click();
+  await loadInputs(name);
+});
 
 // Same tables as video_io.py: max luma samples per picture / per second per level; side <=
 // sqrt(8 * max); the encoder checks the frame padded to 16-pixel blocks.
@@ -318,6 +326,8 @@ function fitLevel(codec, level, w, h, fps) {
 }
 
 function updateSizeInfo() {
+  const dv = parseFloat(form.input_downscale.value) || 1;
+  $("#downscale-hint").textContent = dv === 1 ? "1 = original size" : `${(100 / dv).toFixed(dv % 1 ? 1 : 0)} % of width and height`;
   if (!probeInfo || !system) { $("#size-info").textContent = ""; return; }
   const m = system.models.find((x) => x.name === $("#model").value);
   const scale = m ? m.scale : 4;
@@ -329,6 +339,7 @@ function updateSizeInfo() {
   const mw = Math.round(probeInfo.width / eyes / d), mh = Math.round(probeInfo.height / d);
   const modelOut = `${mw * scale}×${mh * scale}`;
   const fit = fitLevel($("#codec").value, $("#level").value, ow, oh, probeInfo.fps);
+  $("#downscale-hint").textContent = d === 1 ? "1 = original size" : `${(100 / d).toFixed(d % 1 ? 1 : 0)} % = ${mw * eyes}×${mh} before upscaling`;
   const vrMismatch = mode !== "2d" && !form.allow_any_aspect.checked && Math.abs(probeInfo.width - 2 * probeInfo.height) > 0.02 * probeInfo.height;
   $("#size-info").textContent = (vrMismatch ? `⚠ ${probeInfo.width}×${probeInfo.height} is not full side-by-side (width ≠ 2 × height = ${2 * probeInfo.height}): VR modes will refuse it. ` : "") + `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
     (fit ? ` ⚠ too large for level ${$("#level").value} at ${probeInfo.fps.toFixed(2)} fps: will be scaled to ${fit[0]}×${fit[1]}` : "") +
@@ -350,6 +361,7 @@ form.addEventListener("submit", async (ev) => {
   const body = {};
   for (const [k, v] of fd.entries()) if (k !== "gpus") body[k] = v;
   body.gpus = fd.getAll("gpus").map(Number);
+  if (!body.input) { $("#form-msg").textContent = "Upload a video first (or Files tab → New job)."; return; }
   body.roi_per_chunk = form.roi_per_chunk.checked;
   body.allow_any_aspect = form.allow_any_aspect.checked;
   for (const k of ["input_downscale", "output_width", "crf", "maxrate_mbps", "chunk_len", "chunk_overlap", "grid_cols", "grid_rows", "spatial_overlap", "seed", "roi_step"]) body[k] = Number(body[k]);
@@ -373,6 +385,13 @@ $("#upload-file").addEventListener("change", async (ev) => {
   const files = await api("api/files");
   let up = files.partial_uploads.find((p) => p.filename === file.name.replace(/[^A-Za-z0-9._ -]+/g, "_") && p.size === file.size);
   if (!up) up = await api("api/uploads", { method: "POST", body: JSON.stringify({ filename: file.name, size: file.size }) });
+  if (up.existing) {  // same name and size already on the server: nothing to transfer
+    bar.value = 100;
+    label.textContent = `already on the server as ${up.name} – not uploaded again`;
+    await loadInputs(up.name);
+    ev.target.value = "";
+    return;
+  }
   let offset = up.offset || 0;
   const started = Date.now(), startOffset = offset;
   try {
@@ -394,7 +413,12 @@ $("#upload-file").addEventListener("change", async (ev) => {
       const rate = (offset - startOffset) / Math.max(1, (Date.now() - started) / 1000);
       bar.value = (100 * offset) / file.size;
       label.textContent = `${bytes(offset)} / ${bytes(file.size)} · ${bytes(rate)}/s`;
-      if (res && res.done) { label.textContent = `uploaded as ${res.name}`; await loadInputs(res.name); break; }
+      if (res && res.done) {
+        label.textContent = res.existing ? `already on the server as ${res.name} – kept one copy`
+          : `uploaded as ${res.name}${res.name !== file.name.replace(/[^A-Za-z0-9._ -]+/g, "_") ? " (renamed: a different file with this name exists)" : ""}`;
+        await loadInputs(res.name);
+        break;
+      }
     }
   } catch (err) { label.textContent = `upload failed (${err.message}) – choose the same file again to resume`; }
   ev.target.value = "";
@@ -408,7 +432,7 @@ async function loadFiles() {
     $(`#${kind}-table tbody`).innerHTML = files[kind].map((f) => `
       <tr><td><input type="checkbox" data-kind="${kind}" data-name="${esc(f.name)}" ${f.locked ? "disabled" : ""}></td>
       <td>${esc(f.name)} ${f.locked ? '<span class="badge warn">in use</span>' : ""}</td><td>${bytes(f.size)}</td><td>${date(f.mtime)}</td>
-      <td><a class="button" href="api/files/${kind}/${encodeURIComponent(f.name)}">Download</a></td></tr>`).join("")
+      <td class="actions">${kind === "uploads" ? `<button type="button" data-use-input="${esc(f.name)}">New job</button> ` : ""}<a class="button" href="api/files/${kind}/${encodeURIComponent(f.name)}">Download</a></td></tr>`).join("")
       || `<tr><td colspan="5" class="hint">empty</td></tr>`;
   }
   $("#partials").innerHTML = files.partial_uploads.length ? `<h3>Unfinished uploads</h3><ul>${files.partial_uploads.map((p) =>
