@@ -28,6 +28,7 @@ BASE_FIELDS = ["index", "uuid", "name", "utilization.gpu", "utilization.memory",
                "temperature.gpu", "power.draw", "power.limit", "clocks.sm", "clocks.max.sm", "fan.speed", "pstate",
                "pcie.link.gen.current", "pcie.link.width.current"]
 EXTRA_FIELDS = ["utilization.encoder", "utilization.decoder"]  # newer drivers only
+MIN_FIELDS = ["index", "uuid", "name", "utilization.gpu", "memory.used", "memory.total"]
 
 
 def _number(value):
@@ -100,10 +101,13 @@ class Monitor:
         try:
             out = self._query([f"--query-gpu={','.join(self._fields)}", "--format=csv,noheader,nounits"])
         except subprocess.CalledProcessError as error:
-            if self._fields == BASE_FIELDS:
+            supported = self._supported_fields()
+            if supported == self._fields:
                 self._error = f"nvidia-smi failed: {(error.stderr or error.stdout or str(error)).strip()[:300]}"
                 return []
-            self._fields = BASE_FIELDS  # driver without encoder/decoder utilization fields
+            dropped = [field for field in self._fields if field not in supported]
+            log.info("GPU monitor: this nvidia-smi does not support %s; using %s", dropped, supported)
+            self._fields = supported
             return self._gpus()
         except (OSError, subprocess.SubprocessError) as error:
             self._error = f"nvidia-smi failed: {error}"
@@ -122,6 +126,19 @@ class Monitor:
                     gpu[key] = _number(row[key])
             gpus.append(gpu)
         return gpus
+
+    def _supported_fields(self):
+        """The wanted fields this driver's nvidia-smi knows (names differ between driver versions)."""
+        try:
+            known = self._query(["--help-query-gpu"])
+        except (OSError, subprocess.SubprocessError):
+            known = ""
+        fields = [field for field in BASE_FIELDS + EXTRA_FIELDS if f'"{field}"' in known]
+        if not all(field in fields for field in ("index", "uuid", "name", "memory.used", "memory.total")):
+            fields = MIN_FIELDS
+        if fields == self._fields and self._fields != MIN_FIELDS:
+            fields = MIN_FIELDS  # help lists them but the query still fails: fall back to the basics
+        return fields
 
     def _apps(self):
         """Processes using GPU memory (the GPU workers, NVENC, other containers sharing the GPU)."""

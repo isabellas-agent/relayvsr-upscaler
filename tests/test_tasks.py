@@ -203,6 +203,9 @@ def test_gpu_usage_api(env):
 FAKE_NVIDIA_SMI = r"""#!/bin/sh
 # stand-in nvidia-smi: rejects the encoder/decoder fields like older drivers, N/A for power
 case "$*" in
+  --help-query-gpu) for f in index uuid name utilization.gpu utilization.memory memory.used memory.total \
+      temperature.gpu power.draw power.limit clocks.sm clocks.max.sm fan.speed pstate pcie.link.gen.current \
+      pcie.link.width.current; do echo "\"$f\""; echo "Description of $f."; done; exit 0 ;;
   *utilization.encoder*) echo 'Field "utilization.encoder" is not a valid field to query.' >&2; exit 2 ;;
   *--query-compute-apps*) echo "GPU-aaa, 4242, 9852, /usr/bin/python3"; exit 0 ;;
   *--query-gpu=index,uuid,name,utilization.gpu*)
@@ -234,7 +237,9 @@ def test_gpu_usage_parses_nvidia_smi_and_assets_are_versioned(env, tmp_path, mon
         gpu0, gpu1 = data["samples"][-1]["gpus"]
         assert gpu0["utilization.gpu"] == 97 and gpu0["memory.used"] == 10003 and gpu0["power.draw"] is None
         assert gpu1["pstate"] == "P8" and "utilization.encoder" not in gpu1  # fell back to the base fields
-        assert data["samples"][-1]["apps"] == [{"gpu_uuid": "GPU-aaa", "pid": 4242, "memory_mb": 9852, "name": "python3"}]
+        assert data["samples"][-1]["apps"] == [
+            {"gpu_uuid": "GPU-aaa", "pid": 4242, "memory_mb": 9852, "name": "python3", "label": ""}]
+        assert monitor.monitor._fields == monitor.BASE_FIELDS  # only the unsupported fields were dropped
 
         page = client.get("/")
         assert page.headers["cache-control"] == "no-cache"

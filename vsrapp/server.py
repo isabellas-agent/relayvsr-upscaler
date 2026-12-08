@@ -109,7 +109,11 @@ def system():
 @app.get("/api/gpus/usage")
 def gpu_usage(since: float = 0.0):
     """Resource usage samples (GPUs, GPU processes, host) newer than ``since``; see monitor.py."""
+    from .pipeline import WORKER_PIDS
+
     data = monitor.snapshot(since)
+    data["samples"] = [{**sample, "apps": [{**info, "label": WORKER_PIDS.get(info["pid"], "")} for info in sample["apps"]]}
+                       for sample in data["samples"]]
     job = store.get(runner.current) if runner.current else None
     data["job"] = ({"id": job["id"], "input": Path(job["settings"]["input"]).name, "gpus": job["settings"]["gpus"],
                     "status": job["status"]} if job else None)

@@ -727,7 +727,7 @@ function renderUsage() {
       ${sparkline(`spark-u-${g.index}`, "GPU load", util, 100, pct)}
       ${sparkline(`spark-m-${g.index}`, "VRAM used", mem, total, gib)}
       ${apps.length ? `<table><thead><tr><th>PID</th><th>Process</th><th>VRAM</th></tr></thead><tbody>${apps.map((a) =>
-        `<tr><td>${a.pid}</td><td>${esc(a.name)}</td><td>${num(a.memory_mb / GIB, 1)} GiB</td></tr>`).join("")}</tbody></table>`
+        `<tr><td>${a.pid}</td><td>${esc(a.name)}${a.label ? ` <small class="hint">(${esc(a.label)})</small>` : ""}</td><td>${num(a.memory_mb / GIB, 1)} GiB</td></tr>`).join("")}</tbody></table>`
         : `<p class="hint">No processes on this GPU.</p>`}
     </div>`;
   }).join("") || `<p class="hint">No GPUs found.</p>`;

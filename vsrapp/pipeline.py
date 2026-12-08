@@ -88,6 +88,10 @@ def choose_encoder(settings, all_gpus, width):
     return None, ("libx265" if codec == "hevc" else "libx264") + " (CPU)"
 
 
+# pid -> label of the running GPU worker processes (shown next to nvidia-smi's process list)
+WORKER_PIDS = {}
+
+
 class Pipeline:
     def __init__(self, job_id, settings, state, report, pause_event, abort_event):
         self.job_id = job_id
@@ -241,6 +245,7 @@ class Pipeline:
                     name=f"gpu-worker-{gpu.index}", daemon=True,
                 )
                 proc.start()
+                WORKER_PIDS[proc.pid] = f"GPU {gpu.index} worker, job {self.job_id[:8]}"
                 log.info("started GPU worker for GPU %d (%s) pid %d", gpu.index, gpu.name, proc.pid)
                 procs.append(proc)
                 self._gpu_stats[gpu.index] = {"name": gpu.name, "units": 0, "busy_s": 0.0, "state": "loading"}
@@ -313,6 +318,8 @@ class Pipeline:
                 proc.join(5)
             elif proc.exitcode not in (0, None):
                 log.warning("%s exited with code %s%s", proc.name, proc.exitcode, _exit_hint(proc.exitcode))
+        for proc in procs:
+            WORKER_PIDS.pop(proc.pid, None)
         for stats in self._gpu_stats.values():
             stats["state"] = "stopped"
 
