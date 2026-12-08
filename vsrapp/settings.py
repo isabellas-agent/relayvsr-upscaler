@@ -52,6 +52,7 @@ DEFAULTS = {
     "gpus": [],
     "preset": "quest3_8k",
     "input_downscale": 1.0,
+    "output_height": 0,  # > 0: size the job by the final height; input_downscale and output_width follow from it
     # filled from the preset unless set explicitly
     "output_width": None,
     "codec": None,
@@ -127,6 +128,9 @@ def normalize(raw):
     s["input_downscale"] = float(s["input_downscale"])
     if not 1.0 <= s["input_downscale"] <= 16:
         raise ValueError("input_downscale must be between 1.0 and 16")
+    s["output_height"] = int(s["output_height"] or 0)
+    if s["output_height"] and not 64 <= s["output_height"] <= 16384:
+        raise ValueError("output_height must be 0 (off) or 64..16384")
     s["output_width"] = int(s["output_width"] or 0)
     if s["output_width"] and not 64 <= s["output_width"] <= 16384:
         raise ValueError("output_width must be 0 (native) or 64..16384")

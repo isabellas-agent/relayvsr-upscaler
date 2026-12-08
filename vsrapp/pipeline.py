@@ -124,8 +124,18 @@ class Pipeline:
             bundles.ensure(s["model"])
         spec = bundles.spec_for(s["model"])
         selected = gpu_inventory.by_index(s["gpus"])
-        out_w, out_h = layout.output_size(src["width"], src["height"], s["output_width"], s["input_downscale"], spec.scale)
         notes = []
+        downscale, output_width = s["input_downscale"], s["output_width"]
+        if s.get("output_height"):
+            downscale, output_width = layout.size_for_height(src["width"], src["height"], s["output_height"], spec.scale)
+            native = src["height"] * spec.scale
+            note = (f"output height {s['output_height']}: input downscale {downscale:g} "
+                    f"({100 / downscale:.1f} % of {src['width']}x{src['height']}), output width {output_width}")
+            if s["output_height"] > native:
+                note += f"; above the model's native {native} px, the last step resizes up"
+            log.info(note)
+            notes.append(note)
+        out_w, out_h = layout.output_size(src["width"], src["height"], output_width, downscale, spec.scale)
         fit_w, fit_h = video_io.fit_level(s["codec"], s["level"], out_w, out_h, src["fps"])
         if (fit_w, fit_h) != (out_w, out_h):
             note = (f"output {out_w}x{out_h} at {src['fps']:.2f} fps exceeds {s['codec'].upper()} level {s['level']}; "
@@ -155,6 +165,7 @@ class Pipeline:
             "out_w": out_w,
             "out_h": out_h,
             "scale": spec.scale,
+            "input_downscale": downscale,
             "wan_stride": spec.wan_stride,
             "max_tile_pixels": max_tile,
             "chunk_len": chunk_len,
@@ -549,7 +560,8 @@ class Pipeline:
         else:
             rects = layout.base_regions(s["mode"], src["width"], src["height"])
         regions = layout.plan_regions(
-            rects, src["width"], src["height"], r["out_w"], r["out_h"], s["input_downscale"], r["wan_stride"],
+            rects, src["width"], src["height"], r["out_w"], r["out_h"], r.get("input_downscale", s["input_downscale"]),
+            r["wan_stride"],
             s["spatial_overlap"], (s["grid_cols"], s["grid_rows"]), r["max_tile_pixels"],
         )
         return Chunk(index, start, count, path, regions, boxes)

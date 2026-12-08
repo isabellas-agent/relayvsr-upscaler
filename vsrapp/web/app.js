@@ -236,7 +236,7 @@ $("#model-download").addEventListener("click", async () => {
 function applyPreset() {
   const p = system.presets[$("#preset").value];
   const mode = $("#mode").value;
-  $("#output_width").value = p.output_width[mode];
+  if (!byHeight()) $("#output_width").value = p.output_width[mode];
   $("#codec").value = p.codec;
   $("#crf").value = p.crf;
   $("#maxrate_mbps").value = p.maxrate_mbps;
@@ -325,27 +325,53 @@ function fitLevel(codec, level, w, h, fps) {
   return null;
 }
 
+// "Size by": either the input downscale or the wanted output height (downscale follows), never both
+const byHeight = () => $("#size-by").value === "height";
+$("#size-by").addEventListener("change", () => {
+  $("#downscale-field").classList.toggle("hidden", byHeight());
+  $("#height-field").classList.toggle("hidden", !byHeight());
+  $("#output_width").disabled = byHeight();
+  $("#width-by-height").classList.toggle("hidden", !byHeight());
+  if (byHeight() || !system) updateSizeInfo(); else applyPreset();  // back to the preset's width
+});
+// same as layout.size_for_height
+function sizeForHeight(srcW, srcH, targetH, scale) {
+  const d = Math.min(16, Math.max(1, (srcH * scale) / targetH));
+  return [Math.round(d * 10000) / 10000, Math.round((targetH * srcW) / srcH / 2) * 2];
+}
+
 function updateSizeInfo() {
   const dv = parseFloat(form.input_downscale.value) || 1;
   $("#downscale-hint").textContent = dv === 1 ? "1 = original size" : `${(100 / dv).toFixed(dv % 1 ? 1 : 0)} % of width and height`;
-  if (!probeInfo || !system) { $("#size-info").textContent = ""; return; }
+  if (!probeInfo || !system) { $("#size-info").textContent = ""; $("#height-hint").textContent = "downscale is calculated from this"; return; }
   const m = system.models.find((x) => x.name === $("#model").value);
   const scale = m ? m.scale : 4;
-  const d = parseFloat(form.input_downscale.value) || 1;
+  let d = parseFloat(form.input_downscale.value) || 1;
+  let ow = parseInt($("#output_width").value, 10) || 0;
+  if (byHeight()) {
+    const th = parseInt(form.output_height.value, 10) || 0;
+    if (th >= 64) {
+      [d, ow] = sizeForHeight(probeInfo.width, probeInfo.height, th, scale);
+      const native = probeInfo.height * scale;
+      $("#height-hint").textContent = `→ downscale ÷ ${+d.toFixed(3)} (${(100 / d).toFixed(1)} %)` +
+        (th > native ? ` · above the model's native ${native} px: resized up at the end` : "");
+      $("#output_width").value = ow;
+    } else $("#height-hint").textContent = "64 … 16384 px";
+  }
   const mode = $("#mode").value;
-  const ow = parseInt($("#output_width").value, 10) || Math.round(probeInfo.width / d * scale / 2) * 2;
+  ow = ow || Math.round(probeInfo.width / d * scale / 2) * 2;
   const oh = Math.round(ow * probeInfo.height / probeInfo.width / 2) * 2;
   const eyes = mode === "2d" ? 1 : 2;
   const mw = Math.round(probeInfo.width / eyes / d), mh = Math.round(probeInfo.height / d);
   const modelOut = `${mw * scale}×${mh * scale}`;
   const fit = fitLevel($("#codec").value, $("#level").value, ow, oh, probeInfo.fps);
-  $("#downscale-hint").textContent = d === 1 ? "1 = original size" : `${(100 / d).toFixed(d % 1 ? 1 : 0)} % = ${mw * eyes}×${mh} before upscaling`;
+  if (!byHeight()) $("#downscale-hint").textContent = d === 1 ? "1 = original size" : `${(100 / d).toFixed(d % 1 ? 1 : 0)} % = ${mw * eyes}×${mh} before upscaling`;
   const vrMismatch = mode !== "2d" && !form.allow_any_aspect.checked && Math.abs(probeInfo.width - 2 * probeInfo.height) > 0.02 * probeInfo.height;
   $("#size-info").textContent = (vrMismatch ? `⚠ ${probeInfo.width}×${probeInfo.height} is not full side-by-side (width ≠ 2 × height = ${2 * probeInfo.height}): VR modes will refuse it. ` : "") + `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
     (fit ? ` ⚠ too large for level ${$("#level").value} at ${probeInfo.fps.toFixed(2)} fps: will be scaled to ${fit[0]}×${fit[1]}` : "") +
     (fit ? "" : ow > 8192 && $("#codec").value === "hevc" ? " ⚠ wider than 8192: not playable on Quest / NVENC" : "");
 }
-["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec", "level", "allow_any_aspect", "mode"].includes(e.target.name)) updateSizeInfo(); }));
+["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_height", "output_width", "model", "codec", "level", "allow_any_aspect", "mode"].includes(e.target.name)) updateSizeInfo(); }));
 
 $("#roi-preview-btn").addEventListener("click", async () => {
   const name = $("#input-select").value;
@@ -364,7 +390,9 @@ form.addEventListener("submit", async (ev) => {
   if (!body.input) { $("#form-msg").textContent = "Upload a video first (or Files tab → New job)."; return; }
   body.roi_per_chunk = form.roi_per_chunk.checked;
   body.allow_any_aspect = form.allow_any_aspect.checked;
-  for (const k of ["input_downscale", "output_width", "crf", "maxrate_mbps", "chunk_len", "chunk_overlap", "grid_cols", "grid_rows", "spatial_overlap", "seed", "roi_step"]) body[k] = Number(body[k]);
+  if (byHeight()) { body.input_downscale = 1; body.output_height = Number(form.output_height.value); delete body.output_width; }
+  else body.output_height = 0;
+  for (const k of ["input_downscale", "output_height", "output_width", "crf", "maxrate_mbps", "chunk_len", "chunk_overlap", "grid_cols", "grid_rows", "spatial_overlap", "seed", "roi_step"]) body[k] = Number(body[k]);
   if (!body.gpus.length) { $("#form-msg").textContent = "Select at least one GPU."; return; }
   try {
     await api("api/jobs", { method: "POST", body: JSON.stringify(body) });

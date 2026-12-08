@@ -29,6 +29,16 @@ def output_size(src_w, src_h, output_width, downscale, scale):
     return width, height
 
 
+def size_for_height(src_w, src_h, target_h, scale):
+    """(input_downscale, output_width) that give a final height of ``target_h``.
+
+    The model output is exactly the target when the source is large enough
+    (downscale = source height x model scale / target); a target above the model's native
+    output keeps downscale 1 and the last step resizes up."""
+    downscale = min(16.0, max(1.0, src_h * scale / target_h))
+    return round(downscale, 4), even(target_h * src_w / src_h)
+
+
 @dataclass
 class Tile:
     index: int

@@ -32,6 +32,8 @@ def main(argv=None):
     up.add_argument("--preset", default="quest3_8k")
     up.add_argument("--output-width", type=int)
     up.add_argument("--input-downscale", type=float, default=1.0)
+    up.add_argument("--output-height", type=int, default=0,
+                    help="final height in px; sets the input downscale (and width) automatically")
     up.add_argument("--encoder", default="auto")
     up.add_argument("--chunk-len", type=int, default=0)
     up.add_argument("--chunk-overlap", type=int, default=4)
@@ -89,7 +91,7 @@ def _upscale(args):
     config.ensure_dirs()
     raw = {
         "input": args.input, "gpus": args.gpus, "mode": args.mode, "model": args.model, "preset": args.preset,
-        "input_downscale": args.input_downscale, "encoder": args.encoder, "chunk_len": args.chunk_len,
+        "input_downscale": args.input_downscale, "output_height": args.output_height, "encoder": args.encoder, "chunk_len": args.chunk_len,
         "chunk_overlap": args.chunk_overlap, "grid_cols": args.grid[0], "grid_rows": args.grid[1],
     }
     if args.output_width is not None:

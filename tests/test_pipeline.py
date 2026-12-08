@@ -264,3 +264,19 @@ def test_progress_moves_inside_a_chunk(app, monkeypatch):
     assert partial, [(p.get("frames_done"), p.get("frames_written")) for p in reports]
     assert any(g.get("unit_pct") for p in partial for g in p["gpus"].values())
     assert reports[-1]["frames_done"] == 30
+
+
+def test_output_height_sets_downscale(app):
+    from vsrapp import layout, video_io
+
+    assert layout.size_for_height(3400, 1700, 2160, 2) == (round(3400 / 2160, 4), 4320)
+    assert layout.size_for_height(3400, 1700, 4000, 2) == (1.0, 8000)  # above native 3400: no downscale
+    src = app / "h.mp4"
+    make_video.make(src, width=256, height=128, frames=12, audio=False)
+    out, state = run_job(app, {"input": str(src), "gpus": [0], "mode": "sbs", "chunk_len": 12, "output_height": 256,
+                               "output_width": 7777, **lossless()})
+    r = state["resolved"]
+    assert r["input_downscale"] == 2.0  # 128 px x4 model = 512 native, 256 wanted
+    assert (r["out_w"], r["out_h"]) == (512, 256)  # output_width is ignored when sizing by height
+    info = video_io.probe(str(out))
+    assert (info["width"], info["height"]) == (512, 256)
