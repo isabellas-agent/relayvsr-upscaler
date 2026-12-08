@@ -39,6 +39,7 @@ ComfyUI removed (`vsrapp/model/`).
   - Downloads support HTTP Range.
   - The file manager shows disk usage and supports single and bulk delete. Files used by jobs are locked. Nothing is deleted automatically.
 - **GPUs tab**: live usage of every GPU from `nvidia-smi` every 2 s: load %, VRAM, temperature, power, SM clock, NVENC/NVDEC load, PCIe link, the processes using each GPU, and charts of load and VRAM for the last 10 minutes. It also shows host CPU, RAM and scratch space (`/dev/shm`) and which GPUs the running job uses. Sampling runs only while the page is open (it stops 60 s after the last request). The same data is at `GET /api/gpus/usage`.
+- **Updates reach the browser**: the web files are served with `Cache-Control: no-cache`, and `index.html` loads `app.js` / `style.css` with a content hash in the URL, so a reload after pulling a new image never runs an old script.
 - **Progress per frame**: GPU workers report how far they are inside a chunk, so the progress bar, fps and ETA move while a chunk is being upscaled, not only when it has been written. The running-job card shows the frames upscaled, the frames already encoded, and each GPU's current unit in %.
 - **Benchmark & models tab**: GPU benchmark (peak VRAM and fps per tile size), VRAM calibration (view, edit, reset), model download and INT8 conversion.
 - **INT8 weights** (optional): BF16 bundles can be converted to INT8 conv-rotation weights, which roughly halves the Wan weights (9.4 → ~5 GB).

@@ -197,3 +197,45 @@ def test_gpu_usage_api(env):
         assert "ram_total" in data["samples"][-1]["host"]
         later = client.get(f"/api/gpus/usage?since={data['samples'][-1]['t']}").json()
         assert all(sample["t"] > data["samples"][-1]["t"] for sample in later["samples"])
+
+
+FAKE_NVIDIA_SMI = r"""#!/bin/sh
+# stand-in nvidia-smi: rejects the encoder/decoder fields like older drivers, N/A for power
+case "$*" in
+  *utilization.encoder*) echo 'Field "utilization.encoder" is not a valid field to query.' >&2; exit 2 ;;
+  *--query-compute-apps*) echo "GPU-aaa, 4242, 9852, /usr/bin/python3"; exit 0 ;;
+  *--query-gpu=index,uuid,name,utilization.gpu*)
+    echo "0, GPU-aaa, NVIDIA CMP 170HX, 97, 40, 10003, 65536, 61, [N/A], [N/A], 1410, 1410, [N/A], P0, 1, 4"
+    echo "1, GPU-bbb, NVIDIA CMP 170HX, 0, 0, 3, 65536, 35, [N/A], [N/A], 210, 1410, [N/A], P8, 1, 4"
+    exit 0 ;;
+  *--query-gpu=*) echo "0, GPU-aaa, NVIDIA CMP 170HX, 65536, 10003, 97"; echo "1, GPU-bbb, NVIDIA CMP 170HX, 65536, 3, 0"; exit 0 ;;
+esac
+exit 1
+"""
+
+
+def test_gpu_usage_parses_nvidia_smi_and_assets_are_versioned(env, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from vsrapp import monitor, server
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    script = bin_dir / "nvidia-smi"
+    script.write_text(FAKE_NVIDIA_SMI)
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+    monkeypatch.setattr(monitor, "monitor", monitor.Monitor())
+    monkeypatch.setattr(server, "monitor", monitor.monitor)
+    with TestClient(server.app) as client:
+        data = client.get("/api/gpus/usage").json()
+        assert data["error"] is None, data
+        gpu0, gpu1 = data["samples"][-1]["gpus"]
+        assert gpu0["utilization.gpu"] == 97 and gpu0["memory.used"] == 10003 and gpu0["power.draw"] is None
+        assert gpu1["pstate"] == "P8" and "utilization.encoder" not in gpu1  # fell back to the base fields
+        assert data["samples"][-1]["apps"] == [{"gpu_uuid": "GPU-aaa", "pid": 4242, "memory_mb": 9852, "name": "python3"}]
+
+        page = client.get("/")
+        assert page.headers["cache-control"] == "no-cache"
+        assert 'src="app.js?v=' in page.text and 'href="style.css?v=' in page.text
+        assert client.get("/app.js").headers["cache-control"] == "no-cache"

@@ -607,7 +607,11 @@ async function loadUsage() {
   usage.busy = true;
   try {
     const since = usage.samples.length ? usage.samples[usage.samples.length - 1].t : 0;
-    const data = await api(`api/gpus/usage?since=${since}`);
+    if (!usage.samples.length) $("#gpu-updated").textContent = "loading… (first nvidia-smi sample)";
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 20000);
+    let data;
+    try { data = await api(`api/gpus/usage?since=${since}`, { signal: ctl.signal }); } finally { clearTimeout(timer); }
     usage.keep = data.keep || usage.keep;
     usage.samples.push(...data.samples);
     if (usage.samples.length > usage.keep) usage.samples.splice(0, usage.samples.length - usage.keep);
@@ -616,7 +620,7 @@ async function loadUsage() {
     $("#gpu-error").classList.toggle("hidden", !data.error);
     renderUsage();
   } catch (err) {
-    $("#gpu-error").textContent = `could not load GPU usage: ${err.message}`;
+    $("#gpu-error").textContent = `could not load GPU usage: ${err.name === "AbortError" ? "no answer from the server within 20 s" : err.message}`;
     $("#gpu-error").classList.remove("hidden");
   } finally { usage.busy = false; }
 }
@@ -681,7 +685,7 @@ function sparkHover(clientX, clientY) {
 function renderUsage() {
   const samples = usage.samples;
   const latest = samples[samples.length - 1];
-  if (!latest) return;
+  if (!latest) { $("#gpu-updated").textContent = "no data yet"; return; }
   $("#gpu-updated").textContent = `updated ${new Date(latest.t * 1000).toLocaleTimeString()} · every 2 s`;
   const job = usage.job;
   $("#gpu-job").textContent = job ? `Running job: ${job.input} on GPU ${job.gpus.join(", ")}` : "No job running.";

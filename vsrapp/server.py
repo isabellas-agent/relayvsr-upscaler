@@ -4,6 +4,7 @@ No authentication by design - run it behind the reverse proxy that handles auth.
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -547,4 +548,30 @@ async def delete_files(request: Request):
 
 
 # ------------------------------------------------------------------ UI
-app.mount("/", StaticFiles(directory=str(WEB_DIR), html=True), name="web")
+def _asset_version(name):
+    """Short content hash of a web asset: a new image means new URLs, so browsers never run a stale app.js."""
+    return hashlib.sha256((WEB_DIR / name).read_bytes()).hexdigest()[:12]
+
+
+@app.get("/", include_in_schema=False)
+@app.get("/index.html", include_in_schema=False)
+def index():
+    html = (WEB_DIR / "index.html").read_text()
+    for name in ("app.js", "style.css"):
+        html = html.replace(f'"{name}"', f'"{name}?v={_asset_version(name)}"')
+    return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})
+
+
+class _RevalidatedStatic(StaticFiles):
+    """Static files with Cache-Control: no-cache (revalidate with the ETag on every load).
+
+    Without it browsers cache app.js heuristically and a reload after an update can pair the
+    new index.html with the old script (e.g. an empty new tab)."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/", _RevalidatedStatic(directory=str(WEB_DIR), html=True), name="web")

@@ -57,10 +57,17 @@ class Monitor:
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, daemon=True, name="gpu-monitor")
                 self._thread.start()
+        if not since:
+            # first request after a pause: wait for the sampler's first sample (nvidia-smi can be slow
+            # while GPUs are busy) instead of running a second nvidia-smi in the request
+            deadline = time.time() + 12
+            while not self._history and time.time() < deadline:
+                time.sleep(0.1)
+        with self._lock:
             history = [sample for sample in self._history if sample["t"] > since]
             error = self._error
-        if not history and not since:
-            history = [self._sample()]  # first request: answer right away
+        if not history and not since and error is None:
+            error = "no sample yet: nvidia-smi did not answer within 12 s"
         return {"interval": INTERVAL, "keep": KEEP, "error": error, "samples": history}
 
     # ------------------------------------------------------------------ sampling
@@ -81,7 +88,11 @@ class Monitor:
         return {"t": round(time.time(), 2), "gpus": self._gpus(), "apps": self._apps(), "host": self._host()}
 
     def _query(self, args):
-        return subprocess.run(["nvidia-smi", *args], check=True, capture_output=True, text=True, timeout=10).stdout
+        started = time.time()
+        out = subprocess.run(["nvidia-smi", *args], check=True, capture_output=True, text=True, timeout=10).stdout
+        if time.time() - started > 3:
+            log.info("GPU monitor: nvidia-smi %s took %.1f s", args[0], time.time() - started)
+        return out
 
     def _gpus(self):
         if config.FAKE_ENGINE and shutil.which("nvidia-smi") is None:
