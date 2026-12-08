@@ -1,6 +1,5 @@
 """Streaming video decode, segmented encode and final mux (PyAV only, no ffmpeg CLI)."""
 
-import io
 import logging
 import math
 import queue
@@ -77,56 +76,94 @@ class FrameReader:
 
 # ----------------------------------------------------------------------------- encoding
 
-# Max luma samples per picture (MaxLumaPs) per level.  HEVC: ITU-T H.265 table A.8; H.264:
-# MaxFS (macroblocks) x 256 from H.264 table A-1.  Width and height are each limited to
-# sqrt(8 * MaxLumaPs) as well.  Encoders refuse to open when the frame exceeds the level
-# ("picture dimensions are out of range for specified level").
+# Max luma samples per picture (MaxLumaPs) and per second (MaxLumaSr) per level.  HEVC: ITU-T
+# H.265 table A.8; H.264: MaxFS / MaxMBPS (macroblocks) x 256 from H.264 table A-1.  Width and
+# height are each limited to sqrt(8 * MaxLumaPs) as well.  Encoders refuse to open when the
+# frame exceeds the level ("picture dimensions are out of range for specified level" /
+# "frame rate is out of range for specified level").
 HEVC_LEVEL_PIXELS = {
     "4": 2228224, "4.1": 2228224, "5": 8912896, "5.1": 8912896, "5.2": 8912896,
     "6": 35651584, "6.1": 35651584, "6.2": 35651584,
+}
+HEVC_LEVEL_RATE = {
+    "4": 66846720, "4.1": 133693440, "5": 267386880, "5.1": 534773760, "5.2": 1069547520,
+    "6": 1069547520, "6.1": 2139095040, "6.2": 4278190080,
 }
 H264_LEVEL_PIXELS = {
     "4": 8192 * 256, "4.1": 8192 * 256, "4.2": 8704 * 256, "5": 22080 * 256, "5.1": 36864 * 256,
     "5.2": 36864 * 256, "6": 139264 * 256, "6.1": 139264 * 256, "6.2": 139264 * 256,
 }
+H264_LEVEL_RATE = {
+    "4": 245760 * 256, "4.1": 245760 * 256, "4.2": 522240 * 256, "5": 589824 * 256, "5.1": 983040 * 256,
+    "5.2": 2073600 * 256, "6": 4177920 * 256, "6.1": 8355840 * 256, "6.2": 16711680 * 256,
+}
+# Encoders count the frame padded to whole blocks: x265 checks the level with width and height
+# rounded up to 16 (5970x5970 counts as 5984x5984 and fails level 6.1, 5968x5968 passes); H.264
+# works in 16x16 macroblocks anyway.
+LEVEL_ALIGN = 16
 
 
-def level_limit(codec, level):
-    """(max pixels, max side) for a codec level; None when there is no (known) level."""
+def _padded(n):
+    return -(-n // LEVEL_ALIGN) * LEVEL_ALIGN
+
+
+def level_limit(codec, level, fps=None):
+    """(max pixels, max side) for a codec level at this frame rate; None when there is no (known) level."""
     level = str(level or "").strip()
     if not level:
         return None
     if level.endswith(".0"):
         level = level[:-2]
-    table = HEVC_LEVEL_PIXELS if codec == "hevc" else H264_LEVEL_PIXELS
-    pixels = table.get(level)
+    hevc = codec == "hevc"
+    pixels = (HEVC_LEVEL_PIXELS if hevc else H264_LEVEL_PIXELS).get(level)
     if pixels is None:
         return None
-    return pixels, int(math.sqrt(8 * pixels))
+    side = int(math.sqrt(8 * pixels))
+    rate = (HEVC_LEVEL_RATE if hevc else H264_LEVEL_RATE).get(level)
+    if fps and rate:
+        pixels = min(pixels, int(rate / float(fps)))
+    return pixels, side
 
 
-def fit_level(codec, level, width, height):
-    """Largest even (width, height) with the same aspect ratio that the codec level allows."""
-    limit = level_limit(codec, level)
+def fits_level(codec, level, width, height, fps=None):
+    limit = level_limit(codec, level, fps)
     if limit is None:
+        return True
+    max_pixels, max_side = limit
+    pw, ph = _padded(width), _padded(height)
+    return pw * ph <= max_pixels and max(pw, ph) <= max_side
+
+
+def fit_level(codec, level, width, height, fps=None):
+    """Largest (width, height) with the same aspect ratio that the codec level allows; the
+    width is a multiple of 16 and the height even.
+
+    Accounts for the frame rate (luma samples per second) and for the encoder padding the frame
+    to 16-pixel blocks before it checks the level.
+    """
+    limit = level_limit(codec, level, fps)
+    if limit is None or fits_level(codec, level, width, height, fps):
         return width, height
     max_pixels, max_side = limit
-    if width * height <= max_pixels and max(width, height) <= max_side:
-        return width, height
     aspect = height / width
-    w = width
-    w = min(w, int(math.sqrt(max_pixels / aspect)), max_side, int(max_side / aspect))
-    w -= w % 2
-    while w > 2:
-        h = max(2, int(round(w * aspect / 2.0)) * 2)
-        if w * h <= max_pixels and h <= max_side:
+    w = min(width, int(math.sqrt(max_pixels / aspect)), max_side, int(max_side / aspect))
+    w -= w % LEVEL_ALIGN  # whole blocks: no padding on the width, keeps e.g. SBS exactly 2:1
+    while w >= LEVEL_ALIGN:
+        h = max(2, int(w * aspect / 2.0 + 0.5) * 2)
+        if fits_level(codec, level, w, h, fps):
             return w, h
-        w -= 2
+        w -= LEVEL_ALIGN
     return width, height
 
 
+def shrink(width, height, factor):
+    """(width, height) scaled by factor, width a multiple of 16, height even, same aspect ratio."""
+    w = max(LEVEL_ALIGN, int(width * factor) // LEVEL_ALIGN * LEVEL_ALIGN)
+    return w, max(2, int(round(w * height / width / 2.0)) * 2)
+
+
 def check_encoder(codec, options, width, height, fps_fraction):
-    """Open the encoder with the job's settings and encode one black frame, in memory.
+    """Open the encoder with the job's settings and encode one black frame (nothing is written).
 
     Runs before any GPU work so a bad combination (frame too big for the level, NVENC not
     usable, unknown option) fails the job in seconds instead of after the first chunk.
@@ -134,20 +171,21 @@ def check_encoder(codec, options, width, height, fps_fraction):
     options = dict(options)
     if codec in ("libx265", "libx264"):
         options["preset"] = "ultrafast"  # level / size checks do not depend on the preset
-    buffer = io.BytesIO()
     try:
-        with av.open(buffer, mode="w", format="mp4") as output:
-            stream = output.add_stream(codec, rate=Fraction(*fps_fraction))
-            stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
-            stream.options = options
-            frame = av.VideoFrame(width, height, "yuv420p")
-            for plane in frame.planes:
-                plane.update(bytes(plane.buffer_size))
-            frame.pts = 0
-            for packet in stream.encode(frame):
-                output.mux(packet)
-            for packet in stream.encode(None):
-                output.mux(packet)
+        # Codec only, no container: muxing into an in-memory MP4 failed spuriously from the
+        # third check in a process on ("Not yet implemented in FFmpeg"), and it is the encoder
+        # that has to accept the size / level / device.
+        context = av.CodecContext.create(codec, "w")
+        rate = Fraction(*fps_fraction)
+        context.width, context.height, context.pix_fmt = width, height, "yuv420p"
+        context.time_base, context.framerate = 1 / rate, rate
+        context.options = options
+        frame = av.VideoFrame(width, height, "yuv420p")
+        for plane in frame.planes:
+            plane.update(bytes(plane.buffer_size))
+        frame.pts = 0
+        context.encode(frame)
+        context.encode(None)
     except Exception as error:
         log.error("encoder check failed: %s %dx%d options %s: %s", codec, width, height, options, error)
         raise ValueError(

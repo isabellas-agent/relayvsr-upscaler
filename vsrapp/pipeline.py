@@ -112,22 +112,20 @@ class Pipeline:
         selected = gpu_inventory.by_index(s["gpus"])
         out_w, out_h = layout.output_size(src["width"], src["height"], s["output_width"], s["input_downscale"], spec.scale)
         notes = []
-        fit_w, fit_h = video_io.fit_level(s["codec"], s["level"], out_w, out_h)
+        fit_w, fit_h = video_io.fit_level(s["codec"], s["level"], out_w, out_h, src["fps"])
         if (fit_w, fit_h) != (out_w, out_h):
-            note = (f"output {out_w}x{out_h} exceeds {s['codec'].upper()} level {s['level']}; "
+            note = (f"output {out_w}x{out_h} at {src['fps']:.2f} fps exceeds {s['codec'].upper()} level {s['level']}; "
                     f"scaled to {fit_w}x{fit_h} (same aspect ratio)")
             log.warning(note)
             notes.append(note)
             out_w, out_h = fit_w, fit_h
         max_tile = vram.max_tile_pixels(spec, selected, s["offload"])
-        chunk_len = resolve_chunk_len(s, src, out_w, out_h, len(selected))
-        overlap = min(s["chunk_overlap"], chunk_len - 1)
         all_gpus = gpu_inventory.list_gpus()
         encoder_gpu, encoder_label = choose_encoder(s, all_gpus, out_w)
         self._phase("checking encoder")
         codec, options = video_io.encoder_options(s, encoder_gpu)
         try:
-            video_io.check_encoder(codec, options, out_w, out_h, src["fps_fraction"])
+            out_w, out_h = self._check_encoder(codec, options, out_w, out_h, src, notes)
         except ValueError:
             if s["encoder"] != "auto" or encoder_gpu is None:
                 raise
@@ -135,7 +133,9 @@ class Pipeline:
             log.warning(note)
             notes.append(note)
             encoder_gpu, encoder_label = None, ("libx265" if s["codec"] == "hevc" else "libx264") + " (CPU)"
-            video_io.check_encoder(*video_io.encoder_options(s, None), out_w, out_h, src["fps_fraction"])
+            out_w, out_h = self._check_encoder(*video_io.encoder_options(s, None), out_w, out_h, src, notes)
+        chunk_len = resolve_chunk_len(s, src, out_w, out_h, len(selected))
+        overlap = min(s["chunk_overlap"], chunk_len - 1)
         resolved = {
             "src": src,
             "out_w": out_w,
@@ -153,6 +153,29 @@ class Pipeline:
         if src["fps"] > 60.5 and s["preset"].startswith("quest3"):
             log.warning("Source is %.2f fps; the Quest 3 decodes 8K up to 60 fps", src["fps"])
         return resolved, selected
+
+    def _check_encoder(self, codec, options, out_w, out_h, src, notes):
+        """Encoder check; with a level set, a refused size is shrunk 3 % at a time and retried.
+
+        fit_level already applies the level's limits, but encoders round and pad differently
+        (NVENC, other x265 builds), so the encoder itself has the last word.
+        """
+        w, h = out_w, out_h
+        attempts = 8 if self.s["level"] else 1
+        for attempt in range(attempts):
+            try:
+                video_io.check_encoder(codec, options, w, h, src["fps_fraction"])
+                break
+            except ValueError:
+                if attempt == attempts - 1:
+                    raise
+                w, h = video_io.shrink(w, h, 0.97)
+                log.warning("encoder %s refused the size; retrying at %dx%d", codec, w, h)
+        if (w, h) != (out_w, out_h):
+            note = f"{codec} refused {out_w}x{out_h} at level {self.s['level']}; scaled to {w}x{h}"
+            log.warning(note)
+            notes.append(note)
+        return w, h
 
     def _phase(self, phase):
         self.progress["phase"] = phase

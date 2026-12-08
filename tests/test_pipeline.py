@@ -162,10 +162,36 @@ def test_level_fit_and_encoder_check(app):
     assert w * h <= 35651584 and w % 2 == 0 and h % 2 == 0 and abs(w / h - 2) < 0.01
     assert video_io.fit_level("hevc", "6.1", 8192, 4096) == (8192, 4096)
     assert video_io.fit_level("hevc", "", 20000, 10000) == (20000, 10000)
+    # x265 checks the level on the frame padded to 16: 5970x5970 counts as 5984x5984 and is refused
+    assert video_io.fit_level("hevc", "6.1", 8192, 8192, 30) == (5968, 5968)
+    assert video_io.fit_level("hevc", "6.1", 8192, 4096, 60) == (8192, 4096)
+    w, h = video_io.fit_level("hevc", "6.1", 8192, 4096, 90)  # luma sample rate limit
+    assert w * h * 90 <= 2139095040 and abs(w / h - 2) < 0.01
+    codec, options = video_io.encoder_options({"codec": "hevc", "crf": 18, "maxrate_mbps": 10, "level": "4"})
+    fw, fh = video_io.fit_level("hevc", "4", 2000, 1100, 30)
+    video_io.check_encoder(codec, options, fw, fh, [30, 1])
     codec, options = video_io.encoder_options({"codec": "hevc", "crf": 18, "maxrate_mbps": 10, "level": "4"})
     video_io.check_encoder(codec, options, 1280, 720, [30, 1])
     with pytest.raises(ValueError, match="refuses"):
         video_io.check_encoder(codec, options, 2048, 1152, [30, 1])  # > level 4 picture size
+    for _ in range(4):  # repeated checks in one process (the in-memory MP4 version broke on the third)
+        video_io.check_encoder(codec, options, 640, 360, [30, 1])
+
+
+def test_encoder_refusal_shrinks_and_retries(app):
+    from types import SimpleNamespace
+
+    from vsrapp import pipeline, video_io
+
+    codec, options = video_io.encoder_options({"codec": "hevc", "crf": 18, "maxrate_mbps": 10, "level": "4"})
+    notes = []
+    fake = SimpleNamespace(s={"level": "4"})  # 2064x1104 is just over level 4 (2228224 samples)
+    w, h = pipeline.Pipeline._check_encoder(fake, codec, options, 2064, 1104, {"fps_fraction": [30, 1]}, notes)
+    assert (w, h) != (2064, 1104) and w % 16 == 0 and notes
+    video_io.check_encoder(codec, options, w, h, [30, 1])
+    with pytest.raises(ValueError):  # without a level there is nothing to shrink towards
+        pipeline.Pipeline._check_encoder(SimpleNamespace(s={"level": ""}), "libx265",
+                                         {"x265-params": "level-idc=4"}, 4096, 2176, {"fps_fraction": [30, 1]}, [])
 
 
 def test_oom_recovery_splits_tiles(app, monkeypatch):

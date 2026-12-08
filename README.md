@@ -114,10 +114,14 @@ If even 160² px tiles do not fit, the job fails with a hint (weight offload on,
 
 ### Output size vs. codec level
 
-HEVC/H.264 levels cap the picture size (level 6.1: 35.6 MP, e.g. 8192×4096). If the planned output is larger (for
-example 7680 wide from a square source = 7680×7680), it is scaled down to the largest size with the same aspect
-ratio that the level allows, and the job shows a note. The job form shows the same warning before you queue the job.
-Before any GPU work, the encoder is opened once with the job's real settings. A bad combination then fails in
+HEVC/H.264 levels cap the picture size (level 6.1: 35.6 MP, e.g. 8192×4096) and the pixels per second (level 6.1:
+about 2.14 G/s, so 8192×4096 up to 60 fps; at 90 fps the limit is 6880×3440). Encoders check the frame rounded up to
+whole 16-pixel blocks: x265 counts 5970×5970 as 5984×5984 and refuses it. If the planned output is too large (for
+example 8192 wide from a square source = 8192×8192), it is scaled down to the largest size with the same aspect
+ratio that the level allows at the source frame rate (5968×5968 at 30 fps), with the width a multiple of 16, and the
+job shows a note. The job form shows the same warning before you queue the job.
+Before any GPU work, the encoder is opened once with the job's real settings. If it still refuses the size while a
+level is set, the size is reduced 3 % at a time (up to 7 times) until it accepts; other failures stop the job in
 seconds with the encoder's message, and in `auto` mode a failing NVENC falls back to the CPU encoder.
 
 ## INT8 weights

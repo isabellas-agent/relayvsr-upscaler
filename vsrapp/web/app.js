@@ -269,23 +269,33 @@ async function probeInput() {
 }
 $("#input-select").addEventListener("change", () => probeInput());
 
-// Same table as video_io.py: max luma samples per level; side <= sqrt(8 * max).
+// Same tables as video_io.py: max luma samples per picture / per second per level; side <=
+// sqrt(8 * max); the encoder checks the frame padded to 16-pixel blocks.
 const LEVEL_PIXELS = {
   hevc: { "4": 2228224, "4.1": 2228224, "5": 8912896, "5.1": 8912896, "5.2": 8912896, "6": 35651584, "6.1": 35651584, "6.2": 35651584 },
   h264: { "4": 2097152, "4.1": 2097152, "4.2": 2228224, "5": 5652480, "5.1": 9437184, "5.2": 9437184, "6": 35651584, "6.1": 35651584, "6.2": 35651584 },
 };
-function fitLevel(codec, level, w, h) {
-  const max = (LEVEL_PIXELS[codec] || {})[String(level || "").replace(/\.0$/, "")];
+const LEVEL_RATE = {
+  hevc: { "4": 66846720, "4.1": 133693440, "5": 267386880, "5.1": 534773760, "5.2": 1069547520, "6": 1069547520, "6.1": 2139095040, "6.2": 4278190080 },
+  h264: { "4": 62914560, "4.1": 62914560, "4.2": 133693440, "5": 150994944, "5.1": 251658240, "5.2": 530841600, "6": 1069547520, "6.1": 2139095040, "6.2": 4278190080 },
+};
+const pad16 = (n) => Math.ceil(n / 16) * 16;
+function fitLevel(codec, level, w, h, fps) {
+  const key = String(level || "").replace(/\.0$/, "");
+  let max = (LEVEL_PIXELS[codec] || {})[key];
   if (!max) return null;
   const side = Math.floor(Math.sqrt(8 * max));
-  if (w * h <= max && Math.max(w, h) <= side) return null;
+  const rate = (LEVEL_RATE[codec] || {})[key];
+  if (fps && rate) max = Math.min(max, Math.floor(rate / fps));
+  const fits = (a, b) => pad16(a) * pad16(b) <= max && Math.max(pad16(a), pad16(b)) <= side;
+  if (fits(w, h)) return null;
   const aspect = h / w;
   let nw = Math.min(w, Math.floor(Math.sqrt(max / aspect)), side, Math.floor(side / aspect));
-  nw -= nw % 2;
-  while (nw > 2) {
+  nw -= nw % 16;
+  while (nw >= 16) {
     const nh = Math.max(2, Math.round((nw * aspect) / 2) * 2);
-    if (nw * nh <= max && nh <= side) return [nw, nh];
-    nw -= 2;
+    if (fits(nw, nh)) return [nw, nh];
+    nw -= 16;
   }
   return null;
 }
@@ -301,10 +311,10 @@ function updateSizeInfo() {
   const eyes = mode === "2d" ? 1 : 2;
   const mw = Math.round(probeInfo.width / eyes / d), mh = Math.round(probeInfo.height / d);
   const modelOut = `${mw * scale}×${mh * scale}`;
-  const fit = fitLevel($("#codec").value, $("#level").value, ow, oh);
+  const fit = fitLevel($("#codec").value, $("#level").value, ow, oh, probeInfo.fps);
   const vrMismatch = mode !== "2d" && !form.allow_any_aspect.checked && Math.abs(probeInfo.width - 2 * probeInfo.height) > 0.02 * probeInfo.height;
   $("#size-info").textContent = (vrMismatch ? `⚠ ${probeInfo.width}×${probeInfo.height} is not full side-by-side (width ≠ 2 × height = ${2 * probeInfo.height}): VR modes will refuse it. ` : "") + `Model input ${eyes === 2 ? "per eye " : ""}${mode === "ar_roi" ? "≤ " : ""}${mw}×${mh} → model output ${modelOut} → final ${ow}×${oh}` +
-    (fit ? ` ⚠ too large for level ${$("#level").value}: will be scaled to ${fit[0]}×${fit[1]}` : "") +
+    (fit ? ` ⚠ too large for level ${$("#level").value} at ${probeInfo.fps.toFixed(2)} fps: will be scaled to ${fit[0]}×${fit[1]}` : "") +
     (fit ? "" : ow > 8192 && $("#codec").value === "hevc" ? " ⚠ wider than 8192: not playable on Quest / NVENC" : "");
 }
 ["input", "change"].forEach((evt) => form.addEventListener(evt, (e) => { if (["input_downscale", "output_width", "model", "codec", "level", "allow_any_aspect", "mode"].includes(e.target.name)) updateSizeInfo(); }));
