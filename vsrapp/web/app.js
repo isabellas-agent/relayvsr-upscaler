@@ -714,7 +714,7 @@ function renderUsage() {
     sparkData[`spark-u-${g.index}`] = { points: util, fmt: pct };
     sparkData[`spark-m-${g.index}`] = { points: mem, fmt: gib };
     return `<div class="gpu-card">
-      <h3>GPU ${g.index} · ${esc(g.name)} <small>${esc(g.pstate || "")}${inJob ? " · used by the running job" : ""}</small></h3>
+      <h3>GPU ${g.index} · ${esc(g.name)} <small>${esc(g.pstate || "")}${inJob ? " · in use by the job" : ""}</small></h3>
       <div class="stat-row">
         ${stat("GPU load", num(g["utilization.gpu"]), "%", g["utilization.gpu"])}
         ${stat("VRAM", (used / GIB).toFixed(1), `/ ${(total / GIB).toFixed(1)} GiB`, (100 * used) / total)}
