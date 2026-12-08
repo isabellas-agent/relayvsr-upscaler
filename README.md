@@ -155,7 +155,7 @@ The same lines are written to files, which the web UI can show, copy and downloa
 
 | File | In the web UI |
 | --- | --- |
-| `/data/logs/relayvsr.log` (all processes; moved to `.1` at 50 MB on start) | **Logs** tab: live tail, **Copy all**, **Download full log** |
+| `/data/logs/relayvsr.log` (all processes; moved to `.1` at 50 MB on start) | **Logs** tab: live tail of the current server run (since the last start); tick **include older runs** for earlier runs and `relayvsr.log.1`. **Copy all** and **Download log** follow the checkbox (`/api/logs?previous=true`). |
 | `/data/jobs/<id>/job.log` (the job, including its GPU workers) | job row **Log**, error details **Copy error / Copy job log / Download job log**, running job **Show log** |
 | `/data/logs/tasks/<id>.log` (one benchmark / conversion) | task card → log → **Copy full log / Download full log** |
 

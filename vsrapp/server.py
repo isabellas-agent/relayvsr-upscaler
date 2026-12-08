@@ -280,36 +280,43 @@ def job_preview(job_id: str):
     return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
-def _log_response(paths, tail, download, filename):
-    """Text of log files (oldest first).  tail > 0: only the last ``tail`` lines."""
-    paths = [path for path in paths if path.exists()]
+def _log_response(paths, tail, download, filename, headers=None):
+    """Text of log files (oldest first).  tail > 0: only the last ``tail`` lines.
+
+    ``paths`` items are a path or (path, start byte offset)."""
+    items = [(item, 0) if isinstance(item, Path) else item for item in paths]
+    items = [(path, start) for path, start in items if path.exists()]
+    headers = dict(headers or {})
     if download:
         def chunks():
-            for path in paths:
+            for path, start in items:
                 with open(path, "rb") as handle:
+                    handle.seek(start)
                     while block := handle.read(1 << 20):
                         yield block
 
-        return StreamingResponse(chunks(), media_type="text/plain; charset=utf-8",
-                                 headers={"Content-Disposition": f'attachment; filename="{filename}"'})
-    if not paths:
-        return Response("", media_type="text/plain")
+        headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return StreamingResponse(chunks(), media_type="text/plain; charset=utf-8", headers=headers)
+    if not items:
+        return Response("", media_type="text/plain", headers=headers)
     lines = []
-    for path in reversed(paths):
+    for path, start in reversed(items):
         with open(path, "rb") as handle:
             size = handle.seek(0, 2)
-            want = max(1, tail) * 512 if tail > 0 else size
-            handle.seek(max(0, size - want))
+            available = max(0, size - start)
+            want = min(available, max(1, tail) * 512) if tail > 0 else available
+            handle.seek(size - want)
             text = handle.read().decode("utf-8", errors="replace")
         part = text.splitlines()
-        if size > want and part:
+        if want < available and part:
             part = part[1:]  # first line is probably cut
         lines = part + lines
         if tail > 0 and len(lines) >= tail:
             break
     if tail > 0:
         lines = lines[-tail:]
-    return Response("\n".join(lines) + "\n", media_type="text/plain; charset=utf-8")
+    return Response("\n".join(lines) + "\n" if lines else "", media_type="text/plain; charset=utf-8",
+                    headers=headers)
 
 
 @app.get("/api/jobs/{job_id}/log")
@@ -321,10 +328,19 @@ def job_log(job_id: str, tail: int = 200, download: bool = False):
 
 
 @app.get("/api/logs")
-def app_log(tail: int = 500, download: bool = False):
-    """Full application log (all processes), the same lines as `docker logs`."""
+def app_log(tail: int = 500, download: bool = False, previous: bool = False):
+    """Application log (all processes), the same lines as `docker logs`.
+
+    By default only the current server run (since the last start); ``previous=true`` adds the
+    lines from earlier runs, including the rotated relayvsr.log.1."""
     main = logs.main_log_path()
-    return _log_response([main.with_name(main.name + ".1"), main], tail, download, "relayvsr.log")
+    session = logs.session_start
+    headers = {}
+    if session is not None and session[0] == main.absolute():
+        headers["X-Log-Session-Start"] = str(session[2])
+    if previous or not headers:
+        return _log_response([main.with_name(main.name + ".1"), main], tail, download, "relayvsr-all.log", headers)
+    return _log_response([(main, session[1])], tail, download, "relayvsr.log", headers)
 
 
 @app.get("/api/tasks/{task_id}/log")

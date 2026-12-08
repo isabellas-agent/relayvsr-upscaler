@@ -224,9 +224,10 @@
       <div class="row">
         <label>Lines <select id="log-lines"><option>200</option><option selected>500</option><option>2000</option><option value="0">all</option></select></label>
         <label class="check"><input type="checkbox" id="log-follow" checked> auto refresh</label>
+        <label class="check" title="By default the log starts at the last server start"><input type="checkbox" id="log-previous"> include older runs</label>
         <button type="button" id="log-refresh">Refresh</button>
         <button type="button" id="log-copy">Copy all</button>
-        <a class="button" href="api/logs?download=true">Download full log</a>
+        <a class="button" id="log-download" href="api/logs?download=true">Download log</a>
         <span id="log-msg" class="hint"></span>
       </div>
       <pre id="app-log" class="log-view"></pre>

@@ -3,6 +3,7 @@
 import os
 import importlib
 import json
+import logging
 import sys
 import time
 
@@ -239,3 +240,25 @@ def test_gpu_usage_parses_nvidia_smi_and_assets_are_versioned(env, tmp_path, mon
         assert page.headers["cache-control"] == "no-cache"
         assert 'src="app.js?v=' in page.text and 'href="style.css?v=' in page.text
         assert client.get("/app.js").headers["cache-control"] == "no-cache"
+
+
+def test_app_log_starts_at_server_start(env):
+    from fastapi.testclient import TestClient
+
+    from vsrapp import logs, server
+
+    main = logs.main_log_path()
+    main.parent.mkdir(parents=True, exist_ok=True)
+    main.with_name(main.name + ".1").write_text("ROTATED OLD LINE\n")
+    with open(main, "a") as handle:
+        handle.write("PREVIOUS RUN LINE\n")
+    with TestClient(server.app) as client:
+        logging.getLogger("vsrapp.test").warning("CURRENT RUN LINE")
+        current = client.get("/api/logs?tail=0")
+        assert "CURRENT RUN LINE" in current.text and "PREVIOUS RUN LINE" not in current.text
+        assert "ROTATED OLD LINE" not in current.text and float(current.headers["X-Log-Session-Start"]) > 0
+        assert "PREVIOUS RUN LINE" not in client.get("/api/logs?tail=5").text
+        assert "PREVIOUS RUN LINE" not in client.get("/api/logs?download=true").text
+        everything = client.get("/api/logs?tail=0&previous=true").text
+        assert everything.index("ROTATED OLD LINE") < everything.index("PREVIOUS RUN LINE") < everything.index("CURRENT RUN LINE")
+        assert "PREVIOUS RUN LINE" in client.get("/api/logs?download=true&previous=true").text

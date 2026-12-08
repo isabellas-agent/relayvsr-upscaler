@@ -17,6 +17,7 @@ import faulthandler
 import logging
 import os
 import sys
+import time
 import threading
 
 FORMAT = "%(asctime)s %(levelname)-7s [%(processName)s] %(name)s: %(message)s"
@@ -68,6 +69,9 @@ def remove_file(handler):
 
 
 _main_handler = None
+# Where the current server run starts in the main log file: (path, byte offset, unix time).
+# The web UI shows only this run by default; older lines (and relayvsr.log.1) on request.
+session_start = None
 
 
 def _attach_main_file(process_name):
@@ -78,7 +82,13 @@ def _attach_main_file(process_name):
         return
     remove_file(_main_handler)
     if process_name == "server":
+        global session_start
         _rotate(path)
+        try:
+            offset = path.stat().st_size
+        except OSError:
+            offset = 0
+        session_start = (path.absolute(), offset, time.time())
     _main_handler = add_file(path)
 
 

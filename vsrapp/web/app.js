@@ -574,21 +574,33 @@ document.addEventListener("click", async (ev) => {
 });
 
 // ------------------------------------------------------------------ logs tab
+// Default: only the current server run; "include older runs" adds earlier runs and relayvsr.log.1.
+const logScope = () => ($("#log-previous").checked ? "&previous=true" : "");
 async function loadAppLog() {
   const lines = $("#log-lines").value;
   const pre = $("#app-log");
   try {
-    const text = await api(`api/logs?tail=${lines}`);
+    const res = await fetch(`api/logs?tail=${lines}${logScope()}`);
+    if (!res.ok) throw new Error(res.statusText);
+    const text = await res.text();
+    const started = parseFloat(res.headers.get("X-Log-Session-Start") || "");
     const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20 || !pre.textContent;
     pre.textContent = text;
     if (atEnd) pre.scrollTop = pre.scrollHeight;
-    $("#log-msg").textContent = `updated ${new Date().toLocaleTimeString()}`;
+    const scope = $("#log-previous").checked ? "all runs" : started ? `since the server start at ${new Date(started * 1000).toLocaleString()}` : "";
+    $("#log-msg").textContent = `${scope ? scope + " · " : ""}updated ${new Date().toLocaleTimeString()}`;
   } catch (err) { $("#log-msg").textContent = `log unavailable: ${err.message}`; }
 }
+function updateLogDownload() {
+  $("#log-download").href = `api/logs?download=true${logScope()}`;
+  $("#log-download").textContent = $("#log-previous").checked ? "Download full log (all runs)" : "Download log (this run)";
+}
+updateLogDownload();
 $("#log-refresh").addEventListener("click", loadAppLog);
 $("#log-lines").addEventListener("change", loadAppLog);
+$("#log-previous").addEventListener("change", () => { $("#app-log").textContent = ""; updateLogDownload(); loadAppLog(); });
 $("#log-copy").addEventListener("click", async (ev) => {
-  try { flash(ev.target, (await copyText(await api("api/logs?tail=0"))) ? "Copied" : "Copy failed"); }
+  try { flash(ev.target, (await copyText(await api(`api/logs?tail=0${logScope()}`))) ? "Copied" : "Copy failed"); }
   catch { flash(ev.target, "Copy failed"); }
 });
 setInterval(() => { if ($("#tab-logs").classList.contains("active") && $("#log-follow").checked) loadAppLog(); }, 3000);
